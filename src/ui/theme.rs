@@ -1,50 +1,52 @@
-//! Koyu tema.
+//! Dark theme.
 //!
-//! Renkler Python sürümündeki `create_dark_palette()` fonksiyonundan birebir
-//! alındı; iki uygulama yan yana açıldığında aynı görünsünler.
+//! The colors are taken verbatim from the `create_dark_palette()` function in
+//! the Python version, so the two apps look the same when opened side by side.
 
 use egui::{Color32, FontData, FontDefinitions, FontFamily, Visuals};
 use std::sync::Arc;
 
-/// Metin fontu.
+/// The text font.
 const TEXT_FONT: &str = "Ubuntu-Light";
 
-/// Simge fontu — ayarlar düğmesindeki "⚙" (U+2699) için.
+/// The icon font — for the "⚙" (U+2699) on the settings button.
 ///
-/// Ubuntu-Light'ta o glif yok ve gömülü dört fonttan yalnızca bunda var. Yedek
-/// zincirinde metin fontundan **sonra** geliyor: ortak karakterlerde metin fontu
-/// kazanmalı.
+/// Ubuntu-Light doesn't have that glyph, and of the four embedded fonts only
+/// this one does. It comes **after** the text font in the fallback chain: the
+/// text font should win on characters they share.
 const ICON_FONT: &str = "emoji-icon-font";
 
-/// `QPalette::Window` — panel zemini.
+/// `QPalette::Window` — panel background.
 const WINDOW: Color32 = Color32::from_rgb(35, 39, 46);
-/// `QPalette::Base` — liste ve metin kutusu zemini.
+/// `QPalette::Base` — list and text box background.
 const BASE: Color32 = Color32::from_rgb(42, 46, 56);
-/// `QPalette::Button` — düğme yüzeyi.
+/// `QPalette::Button` — button surface.
 const BUTTON: Color32 = Color32::from_rgb(58, 63, 75);
-/// `QPalette::Highlight` — seçili öğe.
+/// `QPalette::Highlight` — selected item.
 const HIGHLIGHT: Color32 = Color32::from_rgb(68, 74, 86);
-/// `QPalette::WindowText` / `Text` / `ButtonText` — hepsi aynı renk.
+/// `QPalette::WindowText` / `Text` / `ButtonText` — all the same color.
 const TEXT: Color32 = Color32::from_rgb(245, 246, 250);
 
-/// Durum etiketi için kırmızımsı ton (`window.py` içindeki `color: #e08f8f`).
+/// A reddish tone for the status label (`color: #e08f8f` in `window.py`).
 pub const STATUS_TEXT: Color32 = Color32::from_rgb(224, 143, 143);
 
-/// Yalnızca gereken fontları yükler.
+/// Loads only the fonts that are needed.
 ///
-/// egui'nin varsayılanı dört fontu birden gömüyor: Ubuntu-Light (362 KB), Hack
-/// (309 KB, monospace), NotoEmoji (419 KB) ve emoji-icon-font (324 KB) — toplamı
-/// ~1,4 MB ve hepsi `include_bytes!` ile ikilinin içinde.
+/// egui's default embeds all four fonts at once: Ubuntu-Light (362 KB), Hack
+/// (309 KB, monospace), `NotoEmoji` (419 KB), and emoji-icon-font (324 KB) —
+/// ~1.4 MB total, all inside the binary via `include_bytes!`.
 ///
-/// Burada ikisi yükleniyor: metin fontu ve simge fontu. Düşen ~728 KB, Hack ile
-/// NotoEmoji; uygulama ne monospace metin ne de emoji gösteriyor.
+/// Here two are loaded: the text font and the icon font. What's dropped is
+/// ~728 KB, Hack and `NotoEmoji`; the app shows neither monospace text nor
+/// emoji.
 ///
-/// **Simge fontu bir kez atılmıştı ve ayarlar düğmesi sessizce boşaldı.** Eksik
-/// bir glif hata vermez, sadece çizilmez; `every_glyph_the_interface_uses_is_covered`
-/// testi o yüzden var.
+/// **The icon font was dropped once, and the settings button went silently
+/// blank.** A missing glyph doesn't error, it just isn't drawn; that's why
+/// the `every_glyph_the_interface_uses_is_covered` test exists.
 ///
-/// **Bedeli:** save adında emoji varsa boş kutu ("tofu") görünebilir. Türkçe
-/// karakterler Ubuntu-Light'ta tam olarak var.
+/// **The cost:** if a save's name contains an emoji, an empty box ("tofu")
+/// may show up. Turkish characters are fully present in Ubuntu-Light.
+#[must_use]
 pub fn fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::empty();
     for (name, bytes) in [
@@ -56,9 +58,10 @@ pub fn fonts() -> FontDefinitions {
             .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
     }
 
-    // İki aile de aynı zincire bağlanıyor. `TextStyle::Monospace` varsayılan stil
-    // haritasında duruyor ve boş bir aile istendiğinde egui hiçbir şey çizemez —
-    // uygulama o stili bugün kullanmasa da bağlamak bedava.
+    // Both families are wired to the same chain. `TextStyle::Monospace` stays
+    // in the default style map, and egui can't draw anything when an empty
+    // family is requested — wiring it up is free even though the app doesn't
+    // use that style today.
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         let chain = fonts.families.entry(family).or_default();
         chain.push(TEXT_FONT.to_owned());
@@ -68,26 +71,29 @@ pub fn fonts() -> FontDefinitions {
     fonts
 }
 
-/// Pencere ikonu; çözülemezse `None`.
+/// The window icon; `None` if it can't be decoded.
 ///
-/// `IconData` ham RGBA istiyor. PNG gömülüp açılışta çözülüyor çünkü 256x256 ham
-/// RGBA 256 KB tutar, aynı görüntünün PNG'si 24 KB.
+/// `IconData` wants raw RGBA. The PNG is embedded and decoded at startup
+/// because 256x256 raw RGBA takes 256 KB, while the same image as a PNG is
+/// 24 KB.
 ///
-/// Hata uygulamayı düşürmez: ikon kozmetiktir ve gömülü varlık bozuksa bunu
-/// öğrenmenin yeri açılış değil, testtir (bkz. `the_window_icon_decodes`).
+/// An error doesn't crash the app: the icon is cosmetic, and if the embedded
+/// asset is corrupt, the place to find that out is a test
+/// (see `the_window_icon_decodes`), not startup.
+#[must_use]
 pub fn icon() -> Option<egui::IconData> {
     const ENCODED: &[u8] = include_bytes!("../../assets/icon-256.png");
 
-    // `Cursor`: png 0.18'in çözücüsü `BufRead + Seek` istiyor, çıplak dilim
-    // yalnızca ilkini veriyor.
+    // `Cursor`: png 0.18's decoder wants `BufRead + Seek`, and a bare slice
+    // only provides the former.
     let source = std::io::Cursor::new(ENCODED);
     let mut reader = png::Decoder::new(source).read_info().ok()?;
     let mut rgba = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut rgba).ok()?;
 
-    // Varlık `assets/icon.svg`'den tiny-skia ile üretiliyor ve her zaman RGBA8.
-    // Yine de kontrol ediliyor: dönüştürülmüş bir PNG sessizce yanlış renklerle
-    // çizilmektense hiç çizilmesin.
+    // The asset is generated from `assets/icon.svg` with tiny-skia and is
+    // always RGBA8. It's still checked: a mis-converted PNG should not draw
+    // at all rather than draw silently with the wrong colors.
     if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
         return None;
     }
@@ -100,6 +106,7 @@ pub fn icon() -> Option<egui::IconData> {
     })
 }
 
+#[must_use]
 pub fn dark_visuals() -> Visuals {
     let mut visuals = Visuals::dark();
 
@@ -112,8 +119,8 @@ pub fn dark_visuals() -> Visuals {
     visuals.selection.bg_fill = HIGHLIGHT;
     visuals.selection.stroke.color = TEXT;
 
-    // Qt'de düğme, üzerine gelince ve basılınca aynı fırçayı kullanır; egui
-    // durumları ayrı tuttuğu için hepsini elle eşliyoruz.
+    // In Qt, a button uses the same brush when hovered and when pressed;
+    // since egui keeps the states separate, we map all of them by hand.
     for widget in [
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.hovered,
@@ -135,25 +142,27 @@ mod tests {
 
     #[test]
     fn the_window_icon_decodes() {
-        // Gömülü varlığın bozulduğunu açılışta değil burada öğrenelim: `icon()`
-        // hata halinde sessizce `None` dönüyor ve pencere ikonsuz açılıyor.
+        // Let's find out here, not at startup, if the embedded asset is
+        // corrupt: `icon()` silently returns `None` on error and the window
+        // opens without an icon.
         let icon = icon().expect("gömülü ikon çözülmeli");
         assert_eq!((icon.width, icon.height), (256, 256));
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
-        // Tümüyle saydam bir ikon "çözüldü ama boş" demek olurdu.
+        // A fully transparent icon would mean "decoded but empty".
         assert!(icon.rgba.iter().skip(3).step_by(4).any(|alpha| *alpha > 0));
     }
 
     #[test]
     fn every_glyph_the_interface_uses_is_covered() {
-        // **Regresyon.** Varsayılan font kümesi kapatılınca ayarlar düğmesindeki
-        // "⚙" (U+2699) sessizce boşaldı: o glif yalnızca emoji-icon-font'ta var
-        // ve dört fontun hepsi birden atılmıştı. Hiçbir test görmedi, çünkü
-        // eksik glif bir hata değil, sadece çizilmeyen bir şey.
+        // **Regression.** When the default font set was dropped, the "⚙"
+        // (U+2699) on the settings button went silently blank: that glyph
+        // only exists in emoji-icon-font, and all four fonts had been dropped
+        // at once. No test caught it, because a missing glyph isn't an error,
+        // just something that doesn't get drawn.
         //
-        // Bu test glife değil kurala bakıyor: arayüzün gösterdiği her metin,
-        // yüklü fontlarca kapsanmak zorunda. Yeni bir dizge özel bir karakter
-        // getirirse burada patlar.
+        // This test looks at the rule, not the glyph: every text the
+        // interface shows must be covered by the loaded fonts. If a new
+        // string introduces a special character, it breaks here.
         use skrifa::MetadataProvider as _;
 
         let definitions = fonts();
@@ -168,7 +177,7 @@ mod tests {
 
         for lang in crate::i18n::Lang::ALL {
             for (name, text) in lang.strings().fields() {
-                // Kontrol karakterleri çizilmez, fontta aranmaz.
+                // Control characters aren't drawn, so they aren't looked up in the font.
                 for glyph in text.chars().filter(|glyph| !glyph.is_control()) {
                     assert!(
                         covered(glyph),
@@ -182,8 +191,8 @@ mod tests {
 
     #[test]
     fn every_font_family_resolves_to_a_loaded_font() {
-        // Varsayılan font kümesi kapatıldı; boş kalan bir aile istendiğinde egui
-        // hiçbir şey çizemez ve arayüz sessizce boşalır.
+        // The default font set was dropped; egui can't draw anything when an
+        // empty family is requested, and the interface goes silently blank.
         let fonts = fonts();
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             let names = &fonts.families[&family];

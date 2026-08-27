@@ -1,4 +1,4 @@
-//! 7 Days to Die save klasörünün ve masaüstünün bulunması.
+//! Locating the 7 Days to Die save folder and the desktop.
 
 use crate::core::config::Config;
 use crate::core::paths::{Env, Os, RealEnv};
@@ -7,32 +7,32 @@ use std::path::{Path, PathBuf};
 const GAME_DIR: &str = "7DaysToDie";
 const SAVES_DIR: &str = "Saves";
 
-/// Oyunun save klasörünün işletim sistemine göre varsayılan konumu.
+/// The game's save folder default location, per operating system.
 pub fn default_saves_path_for(os: Os, env: &dyn Env) -> PathBuf {
     let base = match os {
-        // Python `os.path.expandvars(r"%APPDATA%\...")` kullanıyor; APPDATA
-        // tanımsızsa expandvars dizeyi olduğu gibi bırakır ve ortaya
-        // "%APPDATA%\7DaysToDie\Saves" gibi kullanılamaz bir yol çıkar.
-        // Ev dizinine düşmek en azından var olan bir yol üretir.
-        Os::Windows => env
-            .var("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| env.home()),
+        // Python uses `os.path.expandvars(r"%APPDATA%\...")`; if APPDATA is
+        // unset, expandvars leaves the string as-is, producing an unusable
+        // path like "%APPDATA%\7DaysToDie\Saves". Falling back to the home
+        // directory at least produces a path that exists.
+        Os::Windows => env.var("APPDATA").map_or_else(|| env.home(), PathBuf::from),
         Os::MacOs => env.home().join("Library").join("Application Support"),
         Os::Linux => env.home().join(".local").join("share"),
     };
     base.join(GAME_DIR).join(SAVES_DIR)
 }
 
+#[must_use]
 pub fn default_saves_path() -> PathBuf {
     default_saves_path_for(Os::current(), &RealEnv)
 }
 
-/// Kullanıcının tanımladığı yol geçerliyse onu, değilse varsayılanı döndürür.
+/// Returns the user-defined path if it's valid, otherwise the default.
 ///
-/// Python'da bu fonksiyon global `config` tekilini okuyordu. Burada `&Config`
-/// parametre: bağımlılık görünür, testler tekili sıfırlamak zorunda kalmaz ve
-/// değerin import anında donması (Python'un `SAVES_PATH` regresyonu) mümkün değil.
+/// In Python this function read the global `config` singleton. Here `&Config`
+/// is a parameter: the dependency is visible, tests don't have to reset a
+/// singleton, and the value can't freeze at import time (Python's
+/// `SAVES_PATH` regression) — it's simply not possible.
+#[must_use]
 pub fn saves_path(config: &Config) -> PathBuf {
     let custom = config.custom_save_path.trim();
     if !custom.is_empty() && Path::new(custom).is_dir() {
@@ -41,13 +41,13 @@ pub fn saves_path(config: &Config) -> PathBuf {
     default_saves_path()
 }
 
-/// Dışa aktarmanın varsayılan hedefi olan masaüstü dizini.
+/// The desktop directory, the default destination for exports.
 ///
-/// Python burada Qt'nin `QStandardPaths`'ini çağırıyordu, çünkü sabit bir
-/// `~/Desktop`, OneDrive Known Folder Move ile yönlendirilmiş veya İngilizce
-/// olmayan Windows'ta yerelleştirilmiş masaüstünde yanlış sonuç veriyor.
-/// Qt yok; `dirs::desktop_dir()` Windows'ta aynı `SHGetKnownFolderPath` API'sini
-/// kullandığı için doğrudan karşılığı.
+/// Python called Qt's `QStandardPaths` here, because a hardcoded `~/Desktop`
+/// gives the wrong result when it's been redirected by `OneDrive` Known
+/// Folder Move, or on a non-English Windows with a localized desktop. There's
+/// no Qt here; `dirs::desktop_dir()` is the direct equivalent since it uses
+/// the same `SHGetKnownFolderPath` API on Windows.
 pub fn desktop_path() -> PathBuf {
     if let Some(desktop) = dirs::desktop_dir().filter(|path| path.is_dir()) {
         return desktop;
@@ -63,7 +63,8 @@ pub fn desktop_path() -> PathBuf {
     RealEnv.home().join("Desktop")
 }
 
-/// Dışa aktarmanın yazılacağı dizin: masaüstü yoksa ev dizini.
+/// The directory an export is written to: the home directory if there's no desktop.
+#[must_use]
 pub fn export_dir() -> PathBuf {
     let desktop = desktop_path();
     if desktop.is_dir() {
@@ -127,7 +128,8 @@ mod tests {
 
     #[test]
     fn custom_save_path_is_ignored_when_it_is_a_file() {
-        // `is_dir` kontrolü olmasa bir dosya yolu save klasörü sanılırdı.
+        // Without the `is_dir` check, a file path could be mistaken for a
+        // save folder.
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("not-a-directory");
         std::fs::write(&file, b"x").unwrap();
@@ -152,7 +154,8 @@ mod tests {
 
     #[test]
     fn saves_path_tracks_config_changes_rather_than_caching() {
-        // Python'daki regresyonun karşılığı: değer import anında donmamalı.
+        // The counterpart of the Python regression: the value must not
+        // freeze at import time.
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
 

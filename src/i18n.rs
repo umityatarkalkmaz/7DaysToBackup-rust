@@ -1,12 +1,12 @@
-//! Arayüz metinleri.
+//! Interface texts.
 //!
-//! Python'da bu bir sözlükler sözlüğüydü ve her erişim (`LANGUAGES[code][key]`)
-//! çalışma zamanında `KeyError` verebiliyordu. Nitekim geçmişte `_retranslate_ui`
-//! ayarlar düğmesinin metnini atlamıştı. Burada her metin bir struct alanı:
-//! eksik bir alan derleme hatasıdır.
+//! In Python this was a dict of dicts, and every access (`LANGUAGES[code][key]`)
+//! could raise a `KeyError` at runtime. In fact, `_retranslate_ui` once missed
+//! the settings button's text. Here every text is a struct field: a missing
+//! field is a compile error.
 //!
-//! Immediate-mode sayesinde `_retranslate_ui()` diye bir adım da yok — dil
-//! değişince bir sonraki kare zaten yeni [`Strings`]'i okur.
+//! Thanks to immediate mode there's no `_retranslate_ui()` step either — when
+//! the language changes, the next frame already reads the new [`Strings`].
 
 use std::fmt::Display;
 
@@ -20,7 +20,8 @@ pub enum Lang {
 impl Lang {
     pub const ALL: [Lang; 2] = [Lang::Tr, Lang::En];
 
-    /// Yapılandırmada saklanan kod.
+    /// The code stored in the configuration.
+    #[must_use]
     pub fn code(self) -> &'static str {
         match self {
             Lang::Tr => "tr",
@@ -28,7 +29,8 @@ impl Lang {
         }
     }
 
-    /// Dil seçicide gösterilen ad.
+    /// The name shown in the language selector.
+    #[must_use]
     pub fn display(self) -> &'static str {
         match self {
             Lang::Tr => "Türkçe",
@@ -36,7 +38,8 @@ impl Lang {
         }
     }
 
-    /// Bilinmeyen kod varsayılana düşer — Python da öyle yapıyor.
+    /// An unknown code falls back to the default — Python does the same.
+    #[must_use]
     pub fn from_code(code: &str) -> Lang {
         Lang::ALL
             .into_iter()
@@ -44,6 +47,7 @@ impl Lang {
             .unwrap_or_default()
     }
 
+    #[must_use]
     pub fn strings(self) -> &'static Strings {
         match self {
             Lang::Tr => &TR,
@@ -52,14 +56,15 @@ impl Lang {
     }
 }
 
-/// Tek bir dilin bütün metinleri.
+/// All the texts for a single language.
 ///
-/// `{}` içeren alanlar şablondur; [`fill1`] ile doldurulur.
+/// Fields containing `{}` are templates; they're filled in with [`fill1`].
 ///
-/// Dört `*_error` alanı bilerek yer tutucusuz: bunlar bir önek ve arkalarına
-/// hatanın kendisi ekleniyor. Python'da `export_error` hem `{}` içeriyor hem de
-/// `.format("")` ile çağrılıp üstüne `" - {mesaj}"` ekleniyordu; sonuç
-/// "hata oluştu:  - mesaj" gibi çift noktalamalı bir metindi.
+/// The four `*_error` fields are deliberately placeholder-free: they're a
+/// prefix, and the error itself is appended after them. In Python,
+/// `export_error` both contained `{}` and was called with `.format("")`, and
+/// then had `" - {message}"` appended on top; the result was a text with
+/// doubled punctuation, like "an error occurred:  - message".
 #[derive(Debug)]
 pub struct Strings {
     pub title: &'static str,
@@ -247,10 +252,12 @@ pub static EN: Strings = Strings {
     confirm_no: "No",
 };
 
-/// Şablondaki ilk `{}` yerine `value` koyar — Python'un `str.format(arg)` karşılığı.
+/// Puts `value` in place of the first `{}` in the template — the equivalent of
+/// Python's `str.format(arg)`.
 ///
-/// Şablonda `{}` yoksa metin olduğu gibi döner: eksik bir yer tutucu, kullanıcıya
-/// gösterilecek metni bozmaktansa sessizce yoksayılır.
+/// If the template has no `{}`, the text is returned unchanged: rather than
+/// corrupting the text shown to the user, a missing placeholder is silently
+/// ignored.
 pub fn fill1(template: &str, value: impl Display) -> String {
     match template.find("{}") {
         Some(index) => format!("{}{}{}", &template[..index], value, &template[index + 2..]),
@@ -260,10 +267,10 @@ pub fn fill1(template: &str, value: impl Display) -> String {
 
 #[cfg(test)]
 impl Strings {
-    /// Testlerin bütün alanları tek tek gezebilmesi için (ad, değer) çiftleri.
+    /// (name, value) pairs so tests can walk every field individually.
     ///
-    /// `pub(crate)`: `ui::theme` testleri de buradan geçip her glifin yüklü
-    /// fontlarca kapsandığını doğruluyor.
+    /// `pub(crate)`: the `ui::theme` tests also go through here to verify that
+    /// every glyph is covered by the loaded fonts.
     pub(crate) fn fields(&self) -> Vec<(&'static str, &'static str)> {
         vec![
             ("title", self.title),
@@ -347,8 +354,8 @@ mod tests {
 
     #[test]
     fn placeholders_match_across_languages() {
-        // Bir dilde `{}` olup diğerinde olmaması, o dilde yolun/adın hiç
-        // görünmemesi demektir. Python'da bunu yakalayacak bir şey yoktu.
+        // Having `{}` in one language but not the other means the path/name
+        // never appears at all in that language. Python had nothing to catch this.
         for ((name, turkish), (_, english)) in TR.fields().into_iter().zip(EN.fields()) {
             assert_eq!(
                 turkish.matches("{}").count(),
@@ -390,7 +397,7 @@ mod tests {
 
     #[test]
     fn fill1_handles_multibyte_text_around_the_placeholder() {
-        // Dilim sınırları bayt indeksli; Türkçe karakterlerde panik olmamalı.
+        // Slice boundaries are byte-indexed; there must be no panic on Turkish characters.
         assert_eq!(fill1("Şğüöç {} İçerik", "X"), "Şğüöç X İçerik");
     }
 }

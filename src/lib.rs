@@ -1,8 +1,8 @@
-//! 7DaysToBackup — 7 Days to Die save yedekleme aracı.
+//! 7DaysToBackup — a 7 Days to Die save backup tool.
 //!
-//! Katman kuralı: `core` ve `task` içinde `egui`/`eframe` importu yoktur. Python
-//! sürümünde `core/` paketinin Qt'siz tutulmasıyla aynı gerekçe — bu modüllerin
-//! testleri ekransız bir makinede de koşabilmeli.
+//! Layering rule: `core` and `task` have no `egui`/`eframe` import. The same
+//! rationale as keeping the `core/` package free of Qt in the Python version —
+//! these modules' tests must be able to run on a headless machine too.
 
 pub mod core;
 pub mod i18n;

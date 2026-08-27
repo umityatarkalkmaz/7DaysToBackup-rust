@@ -1,4 +1,4 @@
-//! GUI'den bağımsız çekirdek: yollar, yapılandırma, günlükleme ve save işlemleri.
+//! The GUI-independent core: paths, configuration, logging and save operations.
 
 pub mod config;
 pub mod error;

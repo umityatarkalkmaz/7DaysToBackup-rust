@@ -1,27 +1,28 @@
-//! Günlükleme kurulumu.
+//! Logging setup.
 //!
-//! Python sürümündeki kuralı koruyoruz: bu modül **hiçbir koşulda** uygulamayı
-//! düşürmez. Salt-okunur bir konuma kurulum (ör. `C:\Program Files`) günlük
-//! dosyası açamaz; bu, ortada henüz bir arayüz yokken uygulamayı öldürmek için
-//! bir gerekçe değil.
+//! We preserve the rule from the Python version: this module **never** takes
+//! the app down, under any circumstance. An installation in a read-only
+//! location (e.g. `C:\Program Files`) cannot open a log file; that's not a
+//! reason to kill the app before there's even a UI on screen.
 
 use flexi_logger::{Cleanup, Criterion, Duplicate, FileSpec, LoggerHandle, Naming};
 use std::path::Path;
 
-/// Python `RotatingFileHandler(maxBytes=1_000_000, backupCount=3)` kullanıyor.
+/// The Python side uses `RotatingFileHandler(maxBytes=1_000_000, backupCount=3)`.
 const MAX_LOG_BYTES: u64 = 1_000_000;
 const KEPT_LOG_FILES: usize = 3;
 
-/// `SEVENDAYS_DEBUG` tanımlıysa ayrıntılı günlük — Python ile aynı değişken adı.
+/// Verbose logging if `SEVENDAYS_DEBUG` is set — same variable name as Python.
 ///
-/// Seviye bilerek kendi crate'imize daraltılıyor. Düz `"info"` yazıldığında
-/// zbus, wgpu ve winit kendi INFO kayıtlarını da dosyaya döküyor ve tek bir
-/// açılış 2 KB'lık gürültü üretiyor — kullanıcının hata bildirimiyle
-/// gönderdiği günlük okunamaz hale geliyor. Python tarafında bu sorun yoktu,
-/// çünkü orada yalnızca `7DaysToBackup` adlı logger dosyaya yazıyordu.
+/// The level is deliberately narrowed to our own crate. Writing a plain
+/// `"info"` makes zbus, wgpu and winit dump their own INFO records into the
+/// file too, and a single launch produces 2 KB of noise — making the log the
+/// user attaches to a bug report unreadable. The Python side didn't have
+/// this problem, because there only the logger named `7DaysToBackup` wrote
+/// to the file.
 ///
-/// Üçüncü taraf kayıtları gerçekten gerekirse `RUST_LOG` bu ayarı geçersiz kılar
-/// (`try_with_env_or_str`).
+/// If third-party records are genuinely needed, `RUST_LOG` overrides this
+/// setting (`try_with_env_or_str`).
 fn level_spec(debug_requested: bool) -> &'static str {
     if debug_requested {
         "warn, seven_days_to_backup=debug"
@@ -54,13 +55,14 @@ fn file_logger(
         .start()
 }
 
-/// Günlüklemeyi başlatır.
+/// Starts logging.
 ///
-/// Dönen tutamaç **canlı tutulmalı**: düştüğünde flexi_logger arabelleği boşaltır
-/// ve dosyayı kapatır. `main` onu uygulamanın ömrü boyunca elde tutar.
+/// The returned handle **must be kept alive**: when it drops, `flexi_logger`
+/// flushes the buffer and closes the file. `main` holds onto it for the
+/// lifetime of the app.
 ///
-/// Dosyaya yazma kurulamazsa yalnızca stderr'e düşülür; o da olmazsa uygulama
-/// günlüksüz devam eder.
+/// If setting up file logging fails, it falls back to stderr only; if that
+/// fails too, the app continues without logging.
 pub fn init() -> Option<LoggerHandle> {
     let level = level_spec(debug_requested());
     let directory = crate::core::paths::log_dir();
@@ -91,22 +93,24 @@ mod tests {
 
     #[test]
     fn third_party_crates_are_held_at_warn() {
-        // Bu daraltma olmadan zbus/wgpu/winit tek bir açılışta günlüğü doldurur.
+        // Without this narrowing, zbus/wgpu/winit fill up the log in a
+        // single launch.
         for spec in [level_spec(true), level_spec(false)] {
             assert!(spec.starts_with("warn"), "{spec}");
         }
     }
 
-    /// Süreç başına yalnızca bir global logger kaydedilebildiği için günlükleme
-    /// tarafında logger başlatan **tek** test bu. İkincisi eklenirse
-    /// `start()` `SetLoggerError` ile döner ve testler sıraya bağlı hale gelir.
+    /// Since only one global logger can be registered per process, this is
+    /// the **only** test on the logging side that starts a logger. If a
+    /// second one were added, `start()` would return `SetLoggerError` and
+    /// the tests would become order-dependent.
     #[test]
     fn file_logger_writes_into_the_requested_directory() {
         let dir = tempfile::tempdir().unwrap();
         let handle = file_logger("info", dir.path()).expect("logger kurulmalı");
 
-        // Dosya tembel oluşturuluyor: kayıt yazılana ve arabellek boşaltılana
-        // kadar dizin boş kalır.
+        // The file is created lazily: the directory stays empty until a
+        // record is written and the buffer is flushed.
         ::log::info!("test kaydı");
         handle.flush();
 

@@ -1,11 +1,11 @@
-//! Uzun süren işlemlerin arka planda çalıştırılması.
+//! Running long operations in the background.
 //!
-//! Python sürümü `QThreadPool` + Qt sinyalleri kullanıyordu. Burada karşılığı
-//! `std::thread` + bir `mpsc` kanalı + paylaşılan bir iptal bayrağı.
+//! The Python version used `QThreadPool` + Qt signals. Here the equivalent is
+//! `std::thread` + an `mpsc` channel + a shared cancellation flag.
 //!
-//! Bu modül bilerek `egui` içermez — uyandırma bir geri çağırmanın arkasında.
-//! Böylece hem katman kuralı korunur hem de eşzamanlılık mantığı pencere
-//! açmadan test edilebilir.
+//! This module deliberately has no `egui` — the wake-up is behind a callback.
+//! This keeps the layering rule intact and lets the concurrency logic be
+//! tested without opening a window.
 
 use crate::core::OpError;
 use crate::core::ops::ProgressSink;
@@ -16,22 +16,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-/// İki ilerleme bildirimi arasındaki en kısa süre.
+/// The shortest interval between two progress notifications.
 ///
-/// Bir save on binlerce dosya içerebilir. Her dosyada kanal mesajı gönderip
-/// yeniden çizim istemek, işi ilerletmekten çok çizime harcanan bir döngü
-/// yaratır. ~30 fps gözle görülen ilerleme için fazlasıyla yeterli.
+/// A save can contain tens of thousands of files. Sending a channel message
+/// and requesting a repaint for every file creates a loop that spends more
+/// time repainting than making progress. ~30 fps is more than enough for
+/// visibly smooth progress.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(33);
 
-/// İş parçacığı hiç haber vermeden öldüğünde kullanılan mesaj.
+/// The message used when the thread dies without any notice.
 const WORKER_DIED: &str = "arka plan işlemi beklenmedik şekilde sonlandı";
 
-/// Arayüzü yeniden çizmeye çağıran geri çağırma.
+/// The callback that asks the interface to repaint.
 ///
-/// Üretimde `ctx.request_repaint()`, testlerde boş bir kapanış.
+/// `ctx.request_repaint()` in production, an empty closure in tests.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
-/// Hangi işlem çalışıyor. Arayüz başarı/hata metnini buna göre seçer.
+/// Which operation is running. The interface picks its success/error text based on this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskKind {
     Backup,
@@ -41,7 +42,7 @@ pub enum TaskKind {
     Restore,
 }
 
-/// Çalışan iş parçacığından arayüze giden mesajlar.
+/// Messages going from the running thread to the interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TaskEvent {
     Progress { done: u64, total: u64 },
@@ -50,7 +51,7 @@ enum TaskEvent {
     Failed(String),
 }
 
-/// Bir işlemin nihai sonucu.
+/// The final result of an operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Success(TaskKind),
@@ -58,7 +59,7 @@ pub enum Outcome {
     Error(String),
 }
 
-/// Çalışan iş parçacığına verilen [`ProgressSink`].
+/// The [`ProgressSink`] given to the running thread.
 struct ChannelSink {
     sender: Sender<TaskEvent>,
     cancel: Arc<AtomicBool>,
@@ -68,13 +69,14 @@ struct ChannelSink {
 
 impl ProgressSink for ChannelSink {
     fn tick(&self, done: u64, total: u64) -> Result<(), OpError> {
-        // İptal kontrolü her çağrıda: atomik okuma ucuz, gecikmeli iptal değil.
+        // Cancellation is checked on every call: an atomic read is cheap, not
+        // a delayed cancellation.
         if self.cancel.load(Ordering::Relaxed) {
             return Err(OpError::Cancelled);
         }
 
-        // Bildirim kısılır. Son adım her zaman gönderilir ki ilerleme çubuğu
-        // %100'e ulaşmadan kaybolmasın.
+        // Notifications are throttled. The final step is always sent so the
+        // progress bar doesn't disappear before reaching 100%.
         if done == total || self.last_sent.get().elapsed() >= PROGRESS_INTERVAL {
             let _ = self.sender.send(TaskEvent::Progress { done, total });
             (self.wake)();
@@ -84,7 +86,7 @@ impl ProgressSink for ChannelSink {
     }
 }
 
-/// Çalışan bir işleme açılan pencere.
+/// A window onto a running operation.
 pub struct TaskHandle {
     receiver: Receiver<TaskEvent>,
     cancel: Arc<AtomicBool>,
@@ -92,17 +94,19 @@ pub struct TaskHandle {
     cancellable: bool,
     done: u64,
     total: u64,
-    /// En az bir ilerleme mesajı geldi mi. Bkz. [`TaskHandle::fraction`].
+    /// Whether at least one progress message has arrived. See [`TaskHandle::fraction`].
     reported: bool,
     settled: bool,
 }
 
 impl TaskHandle {
+    #[must_use]
     pub fn kind(&self) -> TaskKind {
         self.kind
     }
 
-    /// Silme işlemi iptal edilemez; arayüz iptal düğmesini buna göre çizer.
+    /// The delete operation can't be cancelled; the interface draws the cancel button accordingly.
+    #[must_use]
     pub fn is_cancellable(&self) -> bool {
         self.cancellable
     }
@@ -113,19 +117,22 @@ impl TaskHandle {
         }
     }
 
+    #[must_use]
     pub fn progress(&self) -> (u64, u64) {
         (self.done, self.total)
     }
 
-    /// İlerleme çubuğu için 0.0–1.0 arası oran; henüz bilinmiyorsa `None`.
+    /// The ratio between 0.0 and 1.0 for the progress bar; `None` if not yet known.
     ///
-    /// `None` ile `Some(1.0)` ayrımı önemli. Tek bir `f32` döndürüldüğünde,
-    /// ilk ilerleme mesajı gelmeden önce `total` sıfır oluyor ve "boş save,
-    /// yani bitti" kuralı devreye girip çubuğu daha işin başında **%100**
-    /// gösteriyordu. Arayüz `None` gördüğünde belirsiz bir gösterge çizer.
+    /// The distinction between `None` and `Some(1.0)` matters. When a single
+    /// `f32` was returned, `total` was zero before the first progress message
+    /// arrived, and the "empty save, so it's done" rule kicked in and showed
+    /// the bar at **100%** right at the start of the job. The interface draws
+    /// an indeterminate indicator when it sees `None`.
     ///
-    /// Toplam gerçekten sıfırsa (boş bir save) 1.0 döner — Python'un
-    /// `int(done / total * 100) if total else 100` ifadesiyle aynı karar.
+    /// If the total really is zero (an empty save), 1.0 is returned — the same
+    /// decision as Python's `int(done / total * 100) if total else 100` expression.
+    #[must_use]
     pub fn fraction(&self) -> Option<f32> {
         if !self.reported {
             return None;
@@ -133,12 +140,15 @@ impl TaskHandle {
         if self.total == 0 {
             return Some(1.0);
         }
+        // Display-only progress ratio; `done`/`total` are file or save counts
+        // that never approach f32's 2^24 exact-integer range in practice.
+        #[allow(clippy::cast_precision_loss)]
         Some((self.done as f32 / self.total as f32).clamp(0.0, 1.0))
     }
 
-    /// Kanalı boşaltır; işlem bittiyse sonucunu döndürür.
+    /// Drains the channel; returns the result if the operation has finished.
     ///
-    /// Her karede çağrılmak üzere tasarlandı: bloklamaz.
+    /// Designed to be called on every frame: it doesn't block.
     pub fn poll(&mut self) -> Option<Outcome> {
         if self.settled {
             return None;
@@ -150,29 +160,32 @@ impl TaskHandle {
                     self.total = total;
                     self.reported = true;
                 }
-                Ok(TaskEvent::Finished) => return self.settle(Outcome::Success(self.kind)),
-                Ok(TaskEvent::Cancelled) => return self.settle(Outcome::Cancelled),
-                Ok(TaskEvent::Failed(message)) => return self.settle(Outcome::Error(message)),
+                Ok(TaskEvent::Finished) => return Some(self.settle(Outcome::Success(self.kind))),
+                Ok(TaskEvent::Cancelled) => return Some(self.settle(Outcome::Cancelled)),
+                Ok(TaskEvent::Failed(message)) => {
+                    return Some(self.settle(Outcome::Error(message)));
+                }
                 Err(TryRecvError::Empty) => return None,
-                // İş parçacığı tek bir mesaj göndermeden öldü. Bu dal olmasa
-                // ilerleme penceresi sonsuza kadar açık kalır ve uygulama
-                // kilitlenmiş görünür. Python'da Qt istisnayı yakalayıp `failed`
-                // sinyaline çevirdiği için bu durum ortaya çıkmıyordu.
+                // The thread died without sending a single message. Without
+                // this branch, the progress window would stay open forever
+                // and the app would appear frozen. In Python this couldn't
+                // happen because Qt caught the exception and turned it into a
+                // `failed` signal.
                 Err(TryRecvError::Disconnected) => {
-                    return self.settle(Outcome::Error(WORKER_DIED.to_string()));
+                    return Some(self.settle(Outcome::Error(WORKER_DIED.to_string())));
                 }
             }
         }
     }
 
-    fn settle(&mut self, outcome: Outcome) -> Option<Outcome> {
+    fn settle(&mut self, outcome: Outcome) -> Outcome {
         self.settled = true;
-        Some(outcome)
+        outcome
     }
 }
 
-/// Bir işlemi arka planda başlatır.
-pub fn spawn<F>(kind: TaskKind, cancellable: bool, wake: Wake, work: F) -> TaskHandle
+/// Starts an operation in the background.
+pub fn spawn<F>(kind: TaskKind, cancellable: bool, wake: &Wake, work: F) -> TaskHandle
 where
     F: FnOnce(&dyn ProgressSink) -> Result<(), OpError> + Send + 'static,
 {
@@ -180,7 +193,7 @@ where
     let cancel = Arc::new(AtomicBool::new(false));
 
     let worker_cancel = Arc::clone(&cancel);
-    let worker_wake = Arc::clone(&wake);
+    let worker_wake = Arc::clone(wake);
     std::thread::spawn(move || {
         let sink = ChannelSink {
             sender: sender.clone(),
@@ -189,9 +202,9 @@ where
             last_sent: Cell::new(Instant::now()),
         };
 
-        // Panik yakalanıyor ki kullanıcıya "beklenmedik şekilde sonlandı" yerine
-        // gerçek mesaj gösterilebilsin. Yakalanamayan bir ölüm hâlâ mümkün;
-        // onu `poll` içindeki `Disconnected` dalı karşılar.
+        // The panic is caught so the user can be shown the real message
+        // instead of "ended unexpectedly". A death that can't be caught is
+        // still possible; the `Disconnected` branch in `poll` handles that.
         let event = match std::panic::catch_unwind(AssertUnwindSafe(|| work(&sink))) {
             Ok(Ok(())) => TaskEvent::Finished,
             Ok(Err(OpError::Cancelled)) => TaskEvent::Cancelled,
@@ -232,8 +245,7 @@ mod tests {
         Arc::new(|| {})
     }
 
-    /// Sonuç gelene kadar `poll` eder. Testlerin iş parçacığı zamanlamasına
-    /// bağlı olmaması için.
+    /// Polls until a result arrives. So tests don't depend on thread timing.
     fn wait(handle: &mut TaskHandle) -> Outcome {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -247,25 +259,25 @@ mod tests {
 
     #[test]
     fn successful_work_reports_its_kind() {
-        let mut handle = spawn(TaskKind::Backup, true, silent(), |_sink| Ok(()));
+        let mut handle = spawn(TaskKind::Backup, true, &silent(), |_sink| Ok(()));
         assert_eq!(wait(&mut handle), Outcome::Success(TaskKind::Backup));
     }
 
     #[test]
     fn progress_reaches_the_handle() {
-        let mut handle = spawn(TaskKind::Export, true, silent(), |sink| {
+        let mut handle = spawn(TaskKind::Export, true, &silent(), |sink| {
             sink.tick(7, 10)?;
             sink.tick(10, 10)?;
             Ok(())
         });
         assert_eq!(wait(&mut handle), Outcome::Success(TaskKind::Export));
-        // Son adım kısmaya takılmadan gönderilir.
+        // The final step is sent without getting caught by throttling.
         assert_eq!(handle.progress(), (10, 10));
     }
 
     #[test]
     fn failure_carries_the_message() {
-        let mut handle = spawn(TaskKind::Import, true, silent(), |_sink| {
+        let mut handle = spawn(TaskKind::Import, true, &silent(), |_sink| {
             Err(OpError::EmptyArchive)
         });
         match wait(&mut handle) {
@@ -279,8 +291,8 @@ mod tests {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let observed = Arc::clone(&cancel_flag);
 
-        let mut handle = spawn(TaskKind::Backup, true, silent(), move |sink| {
-            // İptal edilene kadar dön; tick her turda iptali kontrol eder.
+        let mut handle = spawn(TaskKind::Backup, true, &silent(), move |sink| {
+            // Loop until cancelled; tick checks for cancellation on every iteration.
             for step in 0..1_000_000u64 {
                 sink.tick(step, 1_000_000)?;
                 if step > 10 {
@@ -302,7 +314,7 @@ mod tests {
 
     #[test]
     fn a_non_cancellable_task_ignores_cancel() {
-        let mut handle = spawn(TaskKind::Delete, false, silent(), |sink| {
+        let mut handle = spawn(TaskKind::Delete, false, &silent(), |sink| {
             sink.tick(1, 1)?;
             Ok(())
         });
@@ -313,12 +325,12 @@ mod tests {
 
     #[test]
     fn a_panicking_task_surfaces_as_an_error_rather_than_hanging() {
-        let mut handle = spawn(TaskKind::Backup, true, silent(), |_sink| {
+        let mut handle = spawn(TaskKind::Backup, true, &silent(), |_sink| {
             panic!("çekirdekte bir hata");
         });
         match wait(&mut handle) {
             Outcome::Error(message) => {
-                assert!(message.contains("çekirdekte bir hata"), "{message}")
+                assert!(message.contains("çekirdekte bir hata"), "{message}");
             }
             other => panic!("beklenen hata, gelen: {other:?}"),
         }
@@ -326,8 +338,9 @@ mod tests {
 
     #[test]
     fn a_silent_death_surfaces_as_an_error() {
-        // Kanalı hiç mesaj gönderilmeden düşürerek iş parçacığının haber vermeden
-        // ölmesini taklit eder. Bu dal olmasa arayüz sonsuza kadar bekler.
+        // Drops the channel without ever sending a message, simulating a
+        // thread dying without notice. Without this branch, the interface
+        // would wait forever.
         let (sender, receiver) = mpsc::channel();
         drop(sender);
 
@@ -347,17 +360,17 @@ mod tests {
 
     #[test]
     fn poll_is_idempotent_once_settled() {
-        let mut handle = spawn(TaskKind::Backup, true, silent(), |_sink| Ok(()));
-        assert!(wait(&mut handle) == Outcome::Success(TaskKind::Backup));
+        let mut handle = spawn(TaskKind::Backup, true, &silent(), |_sink| Ok(()));
+        assert_eq!(wait(&mut handle), Outcome::Success(TaskKind::Backup));
         assert_eq!(handle.poll(), None);
     }
 
     #[test]
     fn fraction_is_unknown_until_the_first_report() {
-        // Regresyon: tek bir `f32` döndürüldüğünde ilk mesaj gelmeden `total`
-        // sıfır oluyor, "boş save" kuralı devreye giriyor ve ilerleme çubuğu
-        // işin daha başında %100 gösteriyordu.
-        let mut handle = spawn(TaskKind::Backup, true, silent(), |_sink| Ok(()));
+        // Regression: when a single `f32` was returned, `total` was zero
+        // before the first message arrived, the "empty save" rule kicked in,
+        // and the progress bar showed 100% right at the start of the job.
+        let mut handle = spawn(TaskKind::Backup, true, &silent(), |_sink| Ok(()));
         assert_eq!(handle.fraction(), None);
 
         handle.reported = true;
@@ -376,13 +389,13 @@ mod tests {
             observed.fetch_add(1, Ordering::Relaxed);
         });
 
-        let mut handle = spawn(TaskKind::Backup, true, wake, |sink| {
+        let mut handle = spawn(TaskKind::Backup, true, &wake, |sink| {
             sink.tick(1, 1)?;
             Ok(())
         });
         wait(&mut handle);
 
-        // En az bir kez ilerleme için, bir kez de bitiş için.
+        // At least once for progress, and once more for completion.
         assert!(count.load(Ordering::Relaxed) >= 2);
     }
 }

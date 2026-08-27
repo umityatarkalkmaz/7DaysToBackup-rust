@@ -1,71 +1,73 @@
-//! Kullanıcı ayarlarının okunması ve atomik olarak yazılması.
+//! Reading and atomically writing user settings.
 
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
 
-/// Diske yazılan ayarlar.
+/// Settings written to disk.
 ///
-/// Python sürümü serbest biçimli bir sözlük tutuyor ve anahtarları çağrı
-/// yerlerinde dize olarak yazıyordu. Burada alanlar tiplenmiş: yanlış yazılmış
-/// bir anahtar derleme hatası olur, sessizce `None` dönmez.
-// `Eq` yok: `ui_scale` bir `f32` ve kayan nokta `Eq` uygulamaz. Testlerdeki
-// `assert_eq!` karşılaştırmaları `PartialEq` ile çalışmaya devam ediyor.
+/// The Python version kept a free-form dictionary and wrote keys as strings
+/// at each call site. Here the fields are typed: a misspelled key is a
+/// compile error, not a silent `None`.
+// No `Eq`: `ui_scale` is an `f32` and floating point doesn't implement `Eq`.
+// The `assert_eq!` comparisons in the tests keep working via `PartialEq`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Boş dize "otomatik algıla" demektir — Python ile aynı sözleşme.
+    /// An empty string means "auto-detect" — same contract as Python.
     pub custom_save_path: String,
-    /// Boş dize "varsayılan dili kullan" demektir.
+    /// An empty string means "use the default language".
     pub language: String,
-    /// Arayüz ölçeği. `0.0` = otomatik algıla.
+    /// UI scale. `0.0` = auto-detect.
     ///
-    /// egui, Qt'nin aksine masaüstünün yazı tipi boyutunu okumaz; ölçeği yalnızca
-    /// pencere yöneticisinin bildirdiği katsayıdan alır
-    /// (`pixels_per_point = zoom_factor * native_pixels_per_point`). Monitör
-    /// ölçeği %100 iken bu katsayı 1.0'dır ve 1440p bir panelde varsayılan 13 px
-    /// gövde metni, Python/Qt sürümüne göre belirgin biçimde küçük kalıyordu.
-    /// `Ctrl` + `+` çalışıyor ama eframe'in `persistence` özelliği kapalı olduğu
-    /// için her açılışta sıfırlanıyordu; bu alan onu kalıcı yapıyor.
+    /// Unlike Qt, egui does not read the desktop's font size; it only derives
+    /// the scale from the factor the window manager reports
+    /// (`pixels_per_point = zoom_factor * native_pixels_per_point`). At 100%
+    /// monitor scale that factor is 1.0, and on a 1440p panel the default 13 px
+    /// body text ends up noticeably smaller than in the Python/Qt version.
+    /// `Ctrl` + `+` works, but eframe's `persistence` feature is disabled, so it
+    /// reset on every launch; this field makes it persistent.
     ///
-    /// **Ham okunmaz** — [`Config::ui_scale`] üzerinden alınır.
+    /// **Not read raw** — accessed through [`Config::ui_scale`].
     pub ui_scale: f32,
-    /// Otomatik yedekleme aralığı, dakika. `0` = kapalı.
+    /// Auto-backup interval, in minutes. `0` = off.
     ///
-    /// **Ham okunmaz** — [`Config::auto_backup_interval`] üzerinden alınır.
+    /// **Not read raw** — accessed through [`Config::auto_backup_interval`].
     pub auto_backup_minutes: u32,
-    /// Otomatik yedeklemenin save başına saklayacağı yedek sayısı. `0` = sınırsız.
+    /// Number of backups auto-backup keeps per save. `0` = unlimited.
     ///
-    /// **Ham okunmaz** — [`Config::auto_backup_keep`] üzerinden alınır.
+    /// **Not read raw** — accessed through [`Config::auto_backup_keep`].
     pub auto_backup_keep: u32,
 }
 
-/// Kabul edilen en küçük ve en büyük arayüz ölçeği.
+/// The accepted minimum and maximum UI scale.
 ///
-/// egui'nin kendi hata ayıklama arayüzü `0.10..=10.0` aralığını kullanıyor; bu
-/// aralık daha dar, çünkü uçlarda arayüz kullanılamaz hâle geliyor.
+/// egui's own debug UI uses the `0.10..=10.0` range; this range is
+/// narrower, because at the extremes the UI becomes unusable.
 const MIN_UI_SCALE: f32 = 0.5;
 const MAX_UI_SCALE: f32 = 3.0;
 
-/// Otomatik yedekleme aralığının sınırları, dakika.
+/// Bounds for the auto-backup interval, in minutes.
 ///
-/// Alt sınır 1: dakikadan sık yedek almak diski doldurur ve oyunu yavaşlatır.
-/// Üst sınır bir gün: daha seyreği "kapalı" demenin dolambaçlı yolu.
+/// Lower bound is 1: backing up more often than every minute fills the disk
+/// and slows the game down. Upper bound is one day: anything rarer is just a
+/// roundabout way of saying "off".
 const MIN_AUTO_BACKUP_MINUTES: u32 = 1;
 const MAX_AUTO_BACKUP_MINUTES: u32 = 24 * 60;
 
-/// Saklanabilecek en fazla yedek. Sınırsız için alan `0` bırakılır.
+/// Maximum number of backups that can be kept. Leave the field `0` for unlimited.
 const MAX_AUTO_BACKUP_KEEP: u32 = 100;
 
 impl Config {
-    /// Doğrulanmış arayüz ölçeği; otomatik moddaysa `None`.
+    /// The validated UI scale; `None` if in automatic mode.
     ///
-    /// `config.json` düz metin ve kullanıcı dizininde; bozulması zaten öngörülmüş
-    /// bir senaryo (bkz. [`Config::load`]). `"ui_scale": 1e400` geçerli JSON'dur
-    /// ve `f32::INFINITY` olarak ayrıştırılır; negatif ya da çok küçük değerler de
-    /// geçerlidir. `egui::Context::set_zoom_factor` hiçbir doğrulama yapmıyor —
-    /// ne kırpma ne `is_finite` — ve değer doğrudan font rasterleştirmeye gidiyor.
-    /// Doğrulama tek yerde, burada.
+    /// `config.json` is plain text sitting in the user's directory; it being
+    /// corrupted is already an anticipated scenario (see [`Config::load`]).
+    /// `"ui_scale": 1e400` is valid JSON and parses to `f32::INFINITY`; negative
+    /// or vanishingly small values are also valid. `egui::Context::set_zoom_factor`
+    /// performs no validation at all — no clamping, no `is_finite` — and the value
+    /// goes straight into font rasterization. Validation happens in one place, here.
+    #[must_use]
     pub fn ui_scale(&self) -> Option<f32> {
         if !self.ui_scale.is_finite() || self.ui_scale <= 0.0 {
             return None;
@@ -73,11 +75,12 @@ impl Config {
         Some(self.ui_scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE))
     }
 
-    /// Doğrulanmış otomatik yedekleme aralığı; kapalıysa `None`.
+    /// The validated auto-backup interval; `None` if disabled.
     ///
-    /// `ui_scale` ile aynı gerekçe: `config.json` kullanıcı dizininde ve
-    /// bozulması öngörülmüş bir senaryo. Sıfır kapalı demek, geri kalanı
-    /// kullanışlı bir aralığa kırpılıyor.
+    /// Same rationale as `ui_scale`: `config.json` lives in the user's directory
+    /// and corruption is an anticipated scenario. Zero means off; everything
+    /// else is clamped to a usable range.
+    #[must_use]
     pub fn auto_backup_interval(&self) -> Option<std::time::Duration> {
         if self.auto_backup_minutes == 0 {
             return None;
@@ -88,42 +91,50 @@ impl Config {
         Some(std::time::Duration::from_secs(u64::from(minutes) * 60))
     }
 
-    /// Save başına saklanacak yedek sayısı; sınırsızsa `None`.
+    /// Number of backups to keep per save; `None` if unlimited.
+    #[must_use]
     pub fn auto_backup_keep(&self) -> Option<usize> {
         if self.auto_backup_keep == 0 {
             return None;
         }
         Some(self.auto_backup_keep.min(MAX_AUTO_BACKUP_KEEP) as usize)
     }
-    /// Ayarları okur. Hiçbir koşulda başarısız olmaz; okunamayan dosya
-    /// varsayılanlara düşer.
+    /// Reads the settings. Never fails under any circumstance; a file that
+    /// cannot be read falls back to the defaults.
     ///
-    /// Bozuk dosya sessizce yutulmaz, günlüğe yazılır: kullanıcı ayarlarının
-    /// neden sıfırlandığını görebilmeli.
+    /// A corrupt file is not swallowed silently, it's logged: the user should
+    /// be able to see why their settings got reset.
+    #[must_use]
     pub fn load(path: &Path) -> Self {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Self::default(),
             Err(err) => {
-                log::warn!("Ayar dosyası okunamadı ({path:?}): {err}");
+                log::warn!("Ayar dosyası okunamadı ({}): {err}", path.display());
                 return Self::default();
             }
         };
 
         serde_json::from_str(&text).unwrap_or_else(|err| {
-            log::warn!("Ayar dosyası bozuk ({path:?}): {err}");
+            log::warn!("Ayar dosyası bozuk ({}): {err}", path.display());
             Self::default()
         })
     }
 
-    /// Ayarları atomik olarak yazar.
+    /// Writes the settings atomically.
     ///
-    /// `bool` değil `Result` döner: Python sürümünde ayarlar penceresi dönüş
-    /// değerini kontrol etmek zorundaydı ve etmeyi unutmak sessiz veri kaybı
-    /// demekti. `#[must_use]` bunu derleyicinin işi haline getirir.
+    /// Returns `Result`, not `bool`: in the Python version the settings window
+    /// had to check the return value, and forgetting to do so meant silent data
+    /// loss. `#[must_use]` makes this the compiler's job.
     ///
-    /// Geçici dosyaya yaz → fsync → yeniden adlandır sırası kasıtlı: yarıda
-    /// kesilen bir yazma artık ayrıştırılamaz bir config.json bırakamaz.
+    /// The write-to-temp-file → fsync → rename order is deliberate: an
+    /// interrupted write can never leave behind an unparsable config.json.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` has no parent directory, the parent
+    /// directory cannot be created, the temporary file cannot be written or
+    /// fsynced, or the final rename over `path` fails.
     pub fn save(&self, path: &Path) -> Result<(), io::Error> {
         let directory = path.parent().ok_or_else(|| {
             io::Error::new(
@@ -133,7 +144,7 @@ impl Config {
         })?;
         std::fs::create_dir_all(directory)?;
 
-        // Drop olduğunda kendini siler; başarısız bir yazma geride .tmp bırakmaz.
+        // Deletes itself on drop; a failed write leaves no .tmp file behind.
         let mut temp = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer_pretty(&mut temp, self)?;
         temp.as_file().sync_all()?;
@@ -191,8 +202,9 @@ mod tests {
 
     #[test]
     fn unknown_keys_do_not_discard_known_ones() {
-        // Python sözlüğü fazladan anahtarları taşıyordu. serde varsayılan olarak
-        // bilinmeyen alanları yok sayar; asıl önemlisi bilinenlerin okunması.
+        // The Python dictionary carried extra keys. serde ignores unknown
+        // fields by default; what matters is that the known ones are still
+        // read.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::write(&path, r#"{"language":"tr","from_the_future":42}"#).unwrap();
@@ -216,9 +228,9 @@ mod tests {
 
     #[test]
     fn a_hostile_ui_scale_cannot_reach_the_renderer() {
-        // `set_zoom_factor` hiçbir doğrulama yapmıyor ve değer doğrudan font
-        // rasterleştirmeye gidiyor; sonsuz ya da negatif bir ölçek uygulamayı
-        // arayüz çizilmeden öldürebilirdi.
+        // `set_zoom_factor` performs no validation and the value goes
+        // straight into font rasterization; an infinite or negative scale
+        // could kill the app before the UI ever renders.
         for hostile in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -1.0, 0.0] {
             let config = Config {
                 ui_scale: hostile,
@@ -230,7 +242,7 @@ mod tests {
             }
         }
 
-        // Sonlu ama uçlarda olan değerler kırpılır, reddedilmez.
+        // Finite but extreme values are clamped, not rejected.
         for (raw, expected) in [(1e30_f32, MAX_UI_SCALE), (0.0001, MIN_UI_SCALE)] {
             let config = Config {
                 ui_scale: raw,
@@ -244,7 +256,8 @@ mod tests {
     fn a_corrupt_ui_scale_on_disk_does_not_panic() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        // 1e400 geçerli JSON; f64 aralığını aştığı için sonsuza ayrıştırılır.
+        // 1e400 is valid JSON; since it exceeds the f64 range, it parses to
+        // infinity.
         std::fs::write(&path, r#"{"language":"tr","ui_scale":1e400}"#).unwrap();
 
         let config = Config::load(&path);
@@ -260,15 +273,16 @@ mod tests {
 
     #[test]
     fn an_absurd_auto_backup_interval_is_clamped() {
-        // Saniyede bir yedek diski doldurur; on yılda bir "kapalı" demenin
-        // dolambaçlı yoludur. İkisi de kullanışlı aralığa çekiliyor.
+        // A backup every second fills the disk; one every ten years is a
+        // roundabout way of saying "off". Both get pulled into a usable
+        // range.
         let fast = Config {
             auto_backup_minutes: 1,
             ..Default::default()
         };
         assert_eq!(
             fast.auto_backup_interval(),
-            Some(std::time::Duration::from_secs(60))
+            Some(std::time::Duration::from_mins(1))
         );
 
         let slow = Config {
@@ -322,7 +336,8 @@ mod tests {
 
     #[test]
     fn save_reports_failure_instead_of_pretending() {
-        // Üst dizinin yerinde bir dosya var; create_dir_all başarısız olmalı.
+        // A file sits where the parent directory should be; create_dir_all
+        // must fail.
         let dir = tempfile::tempdir().unwrap();
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, b"not a directory").unwrap();
@@ -340,7 +355,7 @@ mod tests {
         sample().save(&path).unwrap();
         let original = std::fs::read_to_string(&path).unwrap();
 
-        // Dizini salt-okunur yap: geçici dosya oluşturulamaz.
+        // Make the directory read-only: the temp file cannot be created.
         let mut perms = std::fs::metadata(dir.path()).unwrap().permissions();
         perms.set_mode(0o500);
         std::fs::set_permissions(dir.path(), perms).unwrap();
@@ -352,8 +367,8 @@ mod tests {
         }
         .save(&path);
 
-        // Silinebilmesi için izinleri geri ver (assert'lerden önce, panik olsa da
-        // tempdir temizlenebilsin).
+        // Restore permissions so it can be deleted (before the assertions,
+        // so the tempdir can be cleaned up even if one panics).
         let mut perms = std::fs::metadata(dir.path()).unwrap().permissions();
         perms.set_mode(0o700);
         std::fs::set_permissions(dir.path(), perms).unwrap();

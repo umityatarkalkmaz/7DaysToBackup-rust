@@ -1,10 +1,10 @@
-//! Arayüz testleri.
+//! UI tests.
 //!
-//! `egui_kittest` uygulamayı başsız çalıştırıp accesskit ağacı üzerinden
-//! sorgulamaya ve tıklamaya izin veriyor. Bu dosya, "derlendi ve açıldı"nın
-//! yeterli olmadığını gösteren bir hatadan sonra eklendi: liste kaydırma
-//! alanları mevcut tüm dikey alanı yiyor ve dört eylem düğmesini pencerenin
-//! dışına itiyordu.
+//! `egui_kittest` runs the app headless and allows querying and clicking
+//! through the accesskit tree. This file was added after a bug that showed
+//! "it compiles and opens" isn't enough: the list scroll areas consumed the
+//! entire available vertical space and pushed the four action buttons off
+//! the window.
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -15,8 +15,8 @@ use seven_days_to_backup::ui::BackupApp;
 
 const WINDOW: egui::Vec2 = egui::vec2(900.0, 600.0);
 
-/// Uygulamanın en dar kullanılabilir hali; `main.rs` bunu asgari boyut olarak
-/// veriyor. Düğmeler burada da görünmek zorunda.
+/// The app's narrowest usable state; `main.rs` gives this as the minimum
+/// size. The buttons must still be visible here too.
 const SMALLEST_WINDOW: egui::Vec2 = egui::vec2(640.0, 420.0);
 
 const ACTION_LABELS: [&str; 6] = [
@@ -28,7 +28,7 @@ const ACTION_LABELS: [&str; 6] = [
     "Yedeği Sil",
 ];
 
-/// İki map ve üç save içeren sahte bir save ağacı.
+/// A fake save tree with two maps and three saves.
 fn build_saves(root: &Path) {
     for (map, saves) in [
         ("Navezgane", &["SaveA", "SaveB"][..]),
@@ -61,10 +61,10 @@ fn fixture() -> Fixture {
         config: Config {
             custom_save_path: saves.path().to_string_lossy().into_owned(),
             language: "tr".to_string(),
-            // Ölçek sabitleniyor: bu dosyadaki bütün yerleşim iddiaları piksel
-            // cinsinden ve otomatik algılama koşucunun monitörüne bağlı olurdu.
+            // The scale is fixed: every layout assertion in this file is in
+            // pixels, and auto-detection would depend on the runner's monitor.
             ui_scale: 1.0,
-            // Otomatik yedekleme kapalı: testler zamana bağlı olmamalı.
+            // Automatic backup is off: tests shouldn't depend on time.
             ..Default::default()
         },
         config_path,
@@ -83,12 +83,13 @@ fn harness(fixture: &Fixture, size: egui::Vec2) -> Harness<'static, BackupApp> {
     harness
 }
 
-/// Bir öğeye verilen değiştiricilerle tıklar.
+/// Clicks an item with the given modifiers.
 ///
-/// `Node::click()` değiştirici taşımıyor, `RawInput`'ta da genel bir `modifiers`
-/// alanı yok. Üstelik `PointerButton` olayının kendi `modifiers` alanı da yetmiyor:
-/// `InputState.modifiers` yalnızca `Event::ModifiersChanged` ile güncelleniyor
-/// (`egui/src/input_state/mod.rs:433`), yani tuşun basıldığı ayrıca bildirilmeli.
+/// `Node::click()` doesn't carry modifiers, and `RawInput` has no general
+/// `modifiers` field either. Moreover, the `PointerButton` event's own
+/// `modifiers` field isn't enough: `InputState.modifiers` is only updated by
+/// `Event::ModifiersChanged` (`egui/src/input_state/mod.rs:433`), so the key
+/// being pressed must be reported separately.
 fn click_with(harness: &mut Harness<'static, BackupApp>, label: &str, modifiers: egui::Modifiers) {
     let pos = harness.get_by_label(label).rect().center();
     let events = &mut harness.input_mut().events;
@@ -104,7 +105,7 @@ fn click_with(harness: &mut Harness<'static, BackupApp>, label: &str, modifiers:
     }
     harness.run();
 
-    // Tuş bırakılıyor: aksi halde sonraki tıklamalara sızardı.
+    // The key is released: otherwise it would leak into subsequent clicks.
     harness
         .input_mut()
         .events
@@ -116,12 +117,13 @@ fn screen(size: egui::Vec2) -> egui::Rect {
     egui::Rect::from_min_size(egui::Pos2::ZERO, size)
 }
 
-// ------------------------------------------------------------------ görünürlük
+// ------------------------------------------------------------------ visibility
 
 #[test]
 fn the_action_buttons_are_inside_the_window() {
-    // Regresyon: kaydırma alanları `auto_shrink([false, false])` ile bütün
-    // dikey alanı alıyordu ve dört düğme de pencerenin altından taşıyordu.
+    // Regression: the scroll areas took up the entire vertical space with
+    // `auto_shrink([false, false])`, and all four buttons overflowed past
+    // the bottom of the window.
     let fixture = fixture();
     let harness = harness(&fixture, WINDOW);
     let bounds = screen(WINDOW);
@@ -170,24 +172,32 @@ fn both_lists_are_visible_alongside_the_buttons() {
     }
 }
 
-// ------------------------------------------------------------------------ ölçek
+// ------------------------------------------------------------------------ scale
 
 #[test]
 fn the_configured_ui_scale_reaches_egui() {
-    // 2560x1440 monitörde arayüzün küçük görünmesi bildirilen kusurdu. egui yazı
-    // boyutlarını mantıksal piksel olarak sabitliyor ve masaüstünün yazı tipi
-    // ayarını hiç okumuyor; tek kaldıraç yakınlaştırma katsayısı.
+    // The interface looking small on a 2560x1440 monitor was the reported
+    // defect. egui fixes font sizes in logical pixels and never reads the
+    // desktop's font setting; the only lever is the zoom factor.
     //
-    // İddia düğme dikdörtgeni üzerinden kurulamıyor: `egui_kittest` her karede
-    // `screen_rect`'i nokta cinsinden sabitliyor (`egui_kittest/src/lib.rs:231`),
-    // oysa gerçek pencerede yakınlaştırma **nokta uzayını küçültür** ve widget'lar
-    // fiziksel olarak büyür. Nokta uzayı sabitlenince etki gözlemlenemez hâle
-    // geliyor. Bizim sorumluluğumuz değerin egui'ye ulaşması; ondan sonrası
-    // egui'nin kendi davranışı. Yerleşimin dar alanda bozulmadığı ayrı testte.
+    // The assertion can't be built on the button rectangle: `egui_kittest`
+    // fixes `screen_rect` in points every frame (`egui_kittest/src/lib.rs:231`),
+    // whereas on a real window, zooming **shrinks the point space** and
+    // widgets grow physically. With the point space fixed, the effect becomes
+    // unobservable. Our responsibility is for the value to reach egui; what
+    // happens after that is egui's own behavior. That the layout doesn't
+    // break in a narrow area is covered in a separate test.
     let mut fixture = fixture();
     fixture.config.ui_scale = 1.5;
 
-    assert_eq!(harness(&fixture, WINDOW).ctx.zoom_factor(), 1.5);
+    // Exact round-trip check: 1.5 is representable exactly in f32, and
+    // `Config::ui_scale`'s clamp is a no-op for an in-range value, so the
+    // value reaching egui must equal the literal bit-for-bit, not just
+    // approximately.
+    #[allow(clippy::float_cmp)]
+    {
+        assert_eq!(harness(&fixture, WINDOW).ctx.zoom_factor(), 1.5);
+    }
 }
 
 #[test]
@@ -201,8 +211,9 @@ fn an_out_of_range_ui_scale_is_clamped_before_it_reaches_egui() {
 
 #[test]
 fn a_hostile_ui_scale_falls_back_instead_of_killing_the_window() {
-    // `config.json` bozulabilir ve `set_zoom_factor` hiçbir doğrulama yapmıyor;
-    // sonsuz bir ölçek arayüz çizilmeden uygulamayı öldürebilirdi.
+    // `config.json` can get corrupted, and `set_zoom_factor` performs no
+    // validation at all; an infinite scale could kill the app before the
+    // interface is ever painted.
     let mut fixture = fixture();
     fixture.config.ui_scale = f32::INFINITY;
     let harness = harness(&fixture, WINDOW);
@@ -217,12 +228,13 @@ fn a_hostile_ui_scale_falls_back_instead_of_killing_the_window() {
 
 #[test]
 fn the_action_buttons_survive_the_smallest_window_when_scaled_up() {
-    // Asgari pencere boyutu ölçekle büyümüyor (bkz. `main.rs`), dolayısıyla
-    // yakınlaştırılmış bir arayüz 640x420 fiziksel pencereye sığmak zorunda.
+    // The minimum window size doesn't grow with the scale (see `main.rs`),
+    // so a zoomed-in interface has to fit inside the 640x420 physical window.
     //
-    // Yakınlaştırma nokta uzayını küçültür: 1.25 ölçekte 640x420 piksellik bir
-    // pencere 512x336 **nokta** eder. Harness nokta uzayını sabitlediği için
-    // ölçeği taklit etmenin doğru yolu, pencereyi bölünmüş boyutta kurmak.
+    // Zooming shrinks the point space: at 1.25 scale, a 640x420-pixel window
+    // amounts to 512x336 **points**. Since the harness fixes the point
+    // space, the correct way to simulate the scale is to set up the window
+    // at the divided size.
     const SCALE: f32 = 1.25;
     let scaled_window = SMALLEST_WINDOW / SCALE;
 
@@ -244,9 +256,10 @@ fn the_action_buttons_survive_the_smallest_window_when_scaled_up() {
 
 #[test]
 fn the_three_lists_sit_side_by_side_without_overlapping() {
-    // Yedek geçmişi üçüncü bir sütun ekledi. Dar pencerede sütunların birbirine
-    // girmediği ve hiçbirinin sıfıra çökmediği burada tutuluyor; ölçek de
-    // hesaba katılıyor çünkü yakınlaştırma nokta uzayını daraltıyor.
+    // Backup history added a third column. This test holds that the columns
+    // don't overlap in a narrow window and that none of them collapse to
+    // zero; the scale is also factored in because zooming narrows the point
+    // space.
     for size in [WINDOW, SMALLEST_WINDOW, SMALLEST_WINDOW / 1.4] {
         let fixture = fixture();
         let harness = harness(&fixture, size);
@@ -281,17 +294,17 @@ fn ctrl_click_adds_a_second_save_to_the_selection() {
     harness.get_by_label("SaveA").click();
     harness.run();
 
-    // Ctrl basılıyken tıklamak seçimi değiştirmek yerine ekler.
+    // Clicking while Ctrl is held adds to the selection instead of replacing it.
     click_with(&mut harness, "SaveB", egui::Modifiers::COMMAND);
 
-    // İki save seçiliyken yedek geçmişi boşalır: hangisinin geçmişi olduğu
-    // belirsiz olurdu.
+    // With two saves selected, the backup history clears: whose history it
+    // would be is ambiguous.
     assert!(
         harness.query_by_label("Bu save'in yedeği yok").is_some(),
         "çoklu seçimde geçmiş sütunu boşalmadı"
     );
 
-    // Yedekleme ikisini birden almalı.
+    // The backup must take both of them.
     harness.get_by_label("Yedekle").click();
     let map_dir = PathBuf::from(&fixture.config.custom_save_path).join("Navezgane");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -330,8 +343,8 @@ fn a_plain_click_replaces_the_selection() {
     harness.run();
     click_with(&mut harness, "SaveB", egui::Modifiers::COMMAND);
 
-    // Düz tıklama yalnız o öğeyi bırakmalı; tek seçim geri geldiğinde geçmiş
-    // sütunu da yeniden o save'e ait olur.
+    // A plain click must leave only that item; once the single selection is
+    // back, the history column also belongs to that save again.
     harness.get_by_label("SaveA").click();
     harness.run();
     harness.get_by_label("Yedekle").click();
@@ -360,9 +373,10 @@ fn a_plain_click_replaces_the_selection() {
 
 #[test]
 fn automatic_backup_does_not_fire_before_its_time() {
-    // Tetiklenme yolunun kendisi `app.rs`'teki birim testinde: aralığın alt
-    // sınırı bir dakika ve entegrasyon testinde saati ileri almanın yolu yok.
-    // Burada tutulan, zamanlayıcının erken ateşlememesi ve pencere açmaması.
+    // The firing path itself is covered by the unit test in `app.rs`: the
+    // interval's lower bound is one minute, and there's no way to fast-forward
+    // the clock in an integration test. What's held here is that the timer
+    // doesn't fire early and doesn't open a window.
     let mut fixture = fixture();
     fixture.config.auto_backup_minutes = 1;
     let map_dir = PathBuf::from(&fixture.config.custom_save_path).join("Navezgane");
@@ -373,8 +387,9 @@ fn automatic_backup_does_not_fire_before_its_time() {
     harness.get_by_label("SaveA").click();
     harness.run();
 
-    // Zamanlayıcı gerçek saate bağlı; bir dakika beklemek yerine `poll_auto_backup`
-    // içindeki koşulun karşılığını doğruluyoruz: hiçbir şey olmadan yedek çıkmamalı.
+    // The timer depends on the real clock; instead of waiting a minute, we
+    // verify the counterpart of the condition inside `poll_auto_backup`: no
+    // backup should appear with nothing having happened.
     harness.step();
     let early: Vec<_> = std::fs::read_dir(&map_dir)
         .unwrap()
@@ -383,7 +398,7 @@ fn automatic_backup_does_not_fire_before_its_time() {
         .collect();
     assert!(early.is_empty(), "vakti gelmeden yedek alındı: {early:?}");
 
-    // Ve hiçbir modal açılmamış olmalı.
+    // And no modal should have opened.
     assert!(harness.query_by_label("Kapat").is_none());
 }
 
@@ -410,7 +425,7 @@ fn automatic_backup_stays_off_when_the_interval_is_zero() {
 
 // ------------------------------------------------------------------- yedekler
 
-/// Bir save'in yanına, geçerli adlandırmayla sahte bir yedek koyar.
+/// Places a fake backup next to a save, with valid naming.
 fn add_backup(root: &Path, map: &str, save: &str, stamp: &str) -> PathBuf {
     let dir = root.join(map).join(format!("{save}_backup_{stamp}"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -420,8 +435,8 @@ fn add_backup(root: &Path, map: &str, save: &str, stamp: &str) -> PathBuf {
 
 #[test]
 fn backups_do_not_appear_in_the_save_list() {
-    // Yedekler save'lerle aynı klasörde duruyor ve eskiden save listesinde
-    // karışık görünüyorlardı; kullanıcı bir yedeğin yedeğini alabiliyordu.
+    // Backups live in the same folder as the saves and used to show up
+    // mixed into the save list; the user could take a backup of a backup.
     let fixture = fixture();
     let root = PathBuf::from(&fixture.config.custom_save_path);
     add_backup(&root, "Navezgane", "SaveA", "2026.08.16-14.30.00");
@@ -445,14 +460,14 @@ fn selecting_a_save_shows_its_backups_newest_first() {
     let root = PathBuf::from(&fixture.config.custom_save_path);
     add_backup(&root, "Navezgane", "SaveA", "2026.08.16-14.30.00");
     add_backup(&root, "Navezgane", "SaveA", "2026.08.17-09.00.00");
-    // Başka bir save'in yedeği sızmamalı.
+    // Another save's backup must not leak through.
     add_backup(&root, "Navezgane", "SaveB", "2026.08.15-11.00.00");
 
     let mut harness = harness(&fixture, WINDOW);
     harness.get_by_label("Navezgane").click();
     harness.run();
 
-    // Save seçilmeden geçmiş boş.
+    // History is empty until a save is selected.
     assert!(harness.query_by_label("16.08.2026 14:30:00").is_none());
 
     harness.get_by_label("SaveA").click();
@@ -513,7 +528,7 @@ fn choosing_a_map_fills_the_save_list() {
     let fixture = fixture();
     let mut harness = harness(&fixture, WINDOW);
 
-    // Başlangıçta hiçbir save görünmüyor.
+    // No save is visible at the start.
     assert!(harness.query_by_label("SaveA").is_none());
 
     harness.get_by_label("Navezgane").click();
@@ -527,7 +542,7 @@ fn choosing_a_map_fills_the_save_list() {
         harness.query_by_label("SaveB").is_some(),
         "SaveB listelenmedi"
     );
-    // Diğer map'in save'i sızmamalı.
+    // The other map's save must not leak through.
     assert!(harness.query_by_label("Alpha").is_none());
 }
 
@@ -549,7 +564,7 @@ fn switching_maps_replaces_the_save_list() {
     assert!(harness.query_by_label("Alpha").is_some());
 }
 
-// ---------------------------------------------------------------------- işlem
+// ---------------------------------------------------------------------- task
 
 #[test]
 fn backing_up_a_save_writes_a_timestamped_copy() {
@@ -563,12 +578,13 @@ fn backing_up_a_save_writes_a_timestamped_copy() {
     harness.run();
     harness.get_by_label("Yedekle").click();
 
-    // Buradan itibaren `run()` değil `step()` kullanılıyor. `run()`, arayüz
-    // yeniden çizim istemeyi bırakana kadar döner ve dört adımda durulmazsa
-    // panikler; ilerleme penceresindeki belirsiz çubuk animasyonlu olduğu için
-    // işlem sürdüğü sürece her karede yeniden çizim ister ve o sınır aşılır.
-    // (Linux'ta yedekleme modal çizilmeye fırsat bulamadan bitiyordu, hata
-    // yalnızca Windows koşucusunda görüldü.)
+    // From here on, `step()` is used instead of `run()`. `run()` returns
+    // once the UI stops requesting a repaint and panics if it hasn't
+    // settled within four steps; since the indeterminate bar in the
+    // progress window is animated, it requests a repaint every frame for
+    // as long as the task runs, and that limit gets exceeded. (On Linux
+    // the backup finished before the modal got a chance to be painted; the
+    // failure was only seen on the Windows runner.)
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while harness.query_by_label("Yedekleme başarılı").is_none() {
         assert!(
@@ -605,7 +621,7 @@ fn deleting_a_save_asks_first() {
     harness.get_by_label("Sil").click();
     harness.run();
 
-    // Onay penceresi çıkmalı ve henüz hiçbir şey silinmemeli.
+    // A confirmation window must appear, and nothing should be deleted yet.
     assert!(
         harness.query_by_label("Hayır").is_some(),
         "onay penceresi açılmadı"
@@ -634,9 +650,9 @@ fn a_missing_saves_folder_reports_itself_without_a_dialog() {
     let config_dir = tempfile::tempdir().unwrap();
     let missing = config_dir.path().join("not-here");
     let config = Config {
-        // Var olmayan özel yol yok sayılır ve varsayılana düşülür; testte
-        // varsayılanın da bulunmaması ihtimaline karşı yalnızca durum
-        // etiketinin biçimini doğruluyoruz.
+        // A nonexistent custom path is ignored and the default is used
+        // instead; in case the default also isn't found, the test only
+        // verifies the shape of the status label.
         custom_save_path: missing.to_string_lossy().into_owned(),
         language: "tr".to_string(),
         ui_scale: 1.0,
@@ -649,7 +665,8 @@ fn a_missing_saves_folder_reports_itself_without_a_dialog() {
         .build_eframe(move |cc| BackupApp::with_config(&cc.egui_ctx, config, config_path));
     harness.run();
 
-    // Save klasörü yoksa uygulama modal açmaz; düğmeler yerinde kalır.
+    // If the save folder doesn't exist, the app doesn't open a modal; the
+    // buttons stay in place.
     for label in ACTION_LABELS {
         assert!(
             harness.query_by_label(label).is_some(),

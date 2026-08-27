@@ -1,4 +1,4 @@
-//! Ayarlar penceresi — `settings_dialog.py` karşılığı.
+//! Settings window — the counterpart to `settings_dialog.py`.
 
 use egui::Ui;
 use std::path::Path;
@@ -7,41 +7,42 @@ use crate::core::config::Config;
 use crate::core::platform;
 use crate::i18n::{Strings, fill1};
 
-/// Ayarlar penceresinin genişliği.
+/// The width of the settings window.
 const WIDTH: f32 = 520.0;
 
-/// Ayarlar penceresinin taslak durumu.
+/// The draft state of the settings window.
 ///
-/// Değişiklikler doğrudan [`Config`] üzerine değil, buraya yazılır. Kullanıcı
-/// İptal derse hiçbir şey değişmemiş olur.
+/// Changes are written here, not directly onto [`Config`]. If the user hits
+/// Cancel, nothing has changed.
 pub struct SettingsState {
     custom_save_path: String,
-    /// Taslak arayüz ölçeği. `None` = otomatik.
+    /// The draft interface scale. `None` = automatic.
     ///
-    /// Kaydırıcı `Option` üzerinde çalışamadığı için ayrı bir onay kutusuyla
-    /// yönetiliyor; kutu işaretliyken değer diske `0.0` olarak yazılır ve
-    /// [`Config::ui_scale`] onu otomatik diye okur.
+    /// Since the slider can't operate on an `Option`, this is managed with a
+    /// separate checkbox; while the box is checked the value is written to
+    /// disk as `0.0`, and [`Config::ui_scale`] reads that as automatic.
     ui_scale: Option<f32>,
-    /// Otomatik yedekleme aralığı, dakika. 0 = kapalı.
+    /// The automatic backup interval, in minutes. 0 = off.
     auto_backup_minutes: u32,
-    /// Saklanacak yedek sayısı. 0 = sınırsız.
+    /// The number of backups to keep. 0 = unlimited.
     auto_backup_keep: u32,
-    /// Kaydetme başarısız olduğunda pencerede gösterilen mesaj.
+    /// The message shown in the window when saving fails.
     error: Option<String>,
 }
 
-/// Pencerenin bu karedeki sonucu.
+/// The window's outcome for this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsOutcome {
-    /// Açık kalmaya devam ediyor.
+    /// Stays open.
     Open,
-    /// Kaydedildi ve kapandı — çağıran listeleri tazelemeli.
+    /// Saved and closed — the caller should refresh its lists.
     Saved,
-    /// Değişiklik yapılmadan kapandı.
+    /// Closed without any change.
     Dismissed,
 }
 
 impl SettingsState {
+    #[must_use]
     pub fn new(config: &Config) -> Self {
         Self {
             custom_save_path: config.custom_save_path.clone(),
@@ -61,8 +62,9 @@ impl SettingsState {
     ) -> SettingsOutcome {
         let mut outcome = SettingsOutcome::Open;
 
-        // `set_width` (asgari değil, sabit): yalnızca asgari verildiğinde uzun
-        // Türkçe yardım metni pencereyi büyütmüyor, sağdan kırpılıyordu.
+        // `set_width` (fixed, not minimum): when only a minimum was given, the
+        // long Turkish help text didn't grow the window — it got clipped on
+        // the right instead.
         ui.set_width(WIDTH);
         ui.heading(strings.settings_title);
         ui.add_space(8.0);
@@ -74,8 +76,9 @@ impl SettingsState {
             ui.label(strings.custom_save_path_label);
 
             ui.horizontal(|ui| {
-                // Genişlik kalan alandan hesaplanıyor: sabit bir değer, iki
-                // düğmenin metni uzadığında (dil değişince) taşmaya yol açar.
+                // The width is computed from the remaining space: a fixed
+                // value would overflow when the two buttons' text grows
+                // longer (on a language change).
                 let buttons = 150.0;
                 ui.add(
                     egui::TextEdit::singleline(&mut self.custom_save_path)
@@ -125,8 +128,9 @@ impl SettingsState {
             ui.horizontal(|ui| {
                 let mut automatic = self.ui_scale.is_none();
                 if ui.checkbox(&mut automatic, strings.ui_scale_auto).changed() {
-                    // Otomatikten çıkarken kaydırıcı, o an geçerli olan ölçekten
-                    // başlasın; 1.0'a atlamak kullanıcıya bir geri adım gibi gelir.
+                    // When leaving automatic mode, the slider should start
+                    // from the currently active scale; jumping to 1.0 would
+                    // feel like a step backward to the user.
                     self.ui_scale = if automatic {
                         None
                     } else {
@@ -161,10 +165,11 @@ impl SettingsState {
         outcome
     }
 
-    /// Ayarları yazar.
+    /// Writes the settings.
     ///
-    /// Yazma başarısız olursa pencere **kapanmaz**. Python sürümündeki karar:
-    /// kaydedilmemiş bir ayarı kaydedilmiş gibi kapatmak sessiz veri kaybıdır.
+    /// If the write fails, the window **does not close**. The decision from
+    /// the Python version: closing as if an unsaved setting were saved is
+    /// silent data loss.
     fn save(
         &mut self,
         config: &mut Config,
@@ -172,7 +177,7 @@ impl SettingsState {
         strings: &Strings,
     ) -> SettingsOutcome {
         let path = self.custom_save_path.trim().to_string();
-        // 0.0 = otomatik; `Config::ui_scale` sözleşmesi bu.
+        // 0.0 = automatic; that's the `Config::ui_scale` contract.
         let scale = self.ui_scale.unwrap_or(0.0);
         let previous = std::mem::replace(&mut config.custom_save_path, path.clone());
         let previous_scale = std::mem::replace(&mut config.ui_scale, scale);
@@ -192,8 +197,9 @@ impl SettingsState {
                 SettingsOutcome::Saved
             }
             Err(error) => {
-                // Bellekteki değeri de geri al: diske gitmeyen bir ayar,
-                // uygulamanın geri kalanında yürürlükte görünmemeli.
+                // Also roll back the in-memory value: a setting that didn't
+                // make it to disk shouldn't appear in effect anywhere else
+                // in the app.
                 config.custom_save_path = previous;
                 config.ui_scale = previous_scale;
                 config.auto_backup_minutes = previous_minutes;
@@ -205,10 +211,10 @@ impl SettingsState {
         }
     }
 
-    /// Save klasörünü sistem dosya yöneticisinde açar.
+    /// Opens the save folder in the system's file manager.
     ///
-    /// Python burada `os.startfile` / `xdg-open` / `open` üçlüsünü elle
-    /// ayırıyordu; `open` crate'i aynı işi tek çağrıda yapar.
+    /// Python branched by hand between `os.startfile` / `xdg-open` / `open`
+    /// here; the `open` crate does the same job in a single call.
     fn open_folder(&mut self, strings: &Strings, config: &Config) {
         let typed = self.custom_save_path.trim();
         let path = if !typed.is_empty() && Path::new(typed).is_dir() {
@@ -218,16 +224,16 @@ impl SettingsState {
         };
 
         if !path.exists() {
-            log::warn!("Klasör açılamadı, yol yok: {path:?}");
+            log::warn!("Klasör açılamadı, yol yok: {}", path.display());
             self.error = Some(fill1(strings.path_not_found, path.display()));
             return;
         }
 
-        // Dosya yöneticisini başlatmak pek çok şekilde başarısız olabilir
-        // (xdg-open yok, masaüstü oturumu yok, işletim sistemi reddediyor);
-        // hepsi kullanıcıya bildirilir, pencere çökmez.
+        // Launching the file manager can fail in many ways (no xdg-open, no
+        // desktop session, the OS refuses); all of them are reported to the
+        // user, and the window doesn't crash.
         match open::that_detached(&path) {
-            Ok(()) => log::info!("Klasör açıldı: {path:?}"),
+            Ok(()) => log::info!("Klasör açıldı: {}", path.display()),
             Err(error) => {
                 log::error!("Klasör açılamadı: {error}");
                 self.error = Some(fill1(strings.open_failed, error));
@@ -268,7 +274,7 @@ mod tests {
 
     #[test]
     fn a_failed_save_keeps_the_dialog_open_and_rolls_back() {
-        // Üst dizinin yerinde bir dosya var; yazma başarısız olmalı.
+        // There's a file in place of the parent directory; the write must fail.
         let dir = tempfile::tempdir().unwrap();
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, b"not a directory").unwrap();
@@ -289,7 +295,7 @@ mod tests {
 
         assert_eq!(outcome, SettingsOutcome::Open);
         assert!(state.error.is_some());
-        // Diske gitmeyen ayar bellekte de yürürlüğe girmemeli.
+        // A setting that didn't make it to disk shouldn't take effect in memory either.
         assert_eq!(config.custom_save_path, "/original");
     }
 

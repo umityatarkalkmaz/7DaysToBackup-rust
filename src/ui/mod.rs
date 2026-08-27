@@ -1,4 +1,4 @@
-//! egui arayüz katmanı.
+//! egui interface layer.
 
 pub mod app;
 pub mod settings;
