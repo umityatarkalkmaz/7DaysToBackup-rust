@@ -1,8 +1,9 @@
-//! Save klasörü işlemleri: yedekle, sil, dışa aktar, içe aktar.
+//! Save folder operations: back up, delete, export, import.
 //!
-//! Bilerek `egui`'den arınmış: hem ekransız test edilebilsinler hem de bir
-//! çalışan iş parçacığında widget'a dokunmadan koşabilsinler. Uzun süren her
-//! fonksiyon bir [`ProgressSink`] alır; arayüz gerçeğini verir, testler sahtesini.
+//! Deliberately free of `egui`: so these can be tested headlessly and also
+//! run on a worker thread without touching a widget. Every long-running
+//! function takes a [`ProgressSink`]; the UI supplies the real one, tests
+//! supply a fake.
 
 use crate::core::OpError;
 use std::fs;
@@ -10,30 +11,35 @@ use std::io;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-/// Bundan fazlasına açıldığını iddia eden arşiv, kullanıcının diskini
-/// doldurmasına izin verilmek yerine reddedilir. Gerçek bir save için fazlasıyla
-/// cömert.
+/// An archive that claims to extract to more than this is rejected rather
+/// than being allowed to fill up the user's disk. Generous by a wide margin
+/// for a real save.
 pub const MAX_EXTRACT_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
-/// Varsayılan sıkıştırma seviyesi.
+/// Default compression level.
 ///
-/// zlib'in varsayılanı 6 yerine 1: save içeriğine zaten sıkıştırılmış bölge
-/// verisi hakim, seviye 6 pratikte aynı boyuttaki bir arşiv için ~%20 daha fazla
-/// zaman harcıyor.
+/// 1 instead of zlib's default of 6: save content is dominated by region
+/// data that's already compressed, and level 6 spends ~20% more time in
+/// practice for an archive of about the same size.
 pub const DEFAULT_COMPRESSION_LEVEL: i64 = 1;
 
-/// İlerleme bildirimi ve iptal kontrolü.
+/// Progress reporting and cancellation checking.
 ///
-/// Python iki ayrı geri çağırma alıyordu (`progress` ve `is_cancelled`). Tek
-/// çağrıda birleştirmek dosya başına iki yerine bir çağrı yapar ve daha önemlisi
-/// "iptali kontrol etmeyi unutma" hatasını yapısal olarak imkânsız kılar: ilerleme
-/// bildiren her yer aynı anda iptali de kontrol etmiş olur.
+/// Python took two separate callbacks (`progress` and `is_cancelled`).
+/// Merging them into a single call makes one call per file instead of two,
+/// and more importantly makes the "forgot to check cancellation" mistake
+/// structurally impossible: every place that reports progress simultaneously
+/// checks for cancellation too.
 pub trait ProgressSink {
-    /// İptal edilmişse [`OpError::Cancelled`] döner; çağıran `?` ile durur.
+    /// Returns [`OpError::Cancelled`] if cancelled; the caller stops via `?`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpError::Cancelled`] if the operation has been cancelled.
     fn tick(&self, done: u64, total: u64) -> Result<(), OpError>;
 }
 
-/// İlerlemeyi umursamayan çağıranlar için.
+/// For callers that don't care about progress.
 pub struct NoopSink;
 
 impl ProgressSink for NoopSink {
@@ -42,49 +48,54 @@ impl ProgressSink for NoopSink {
     }
 }
 
-/// Yedek klasörü adında save adını zaman damgasından ayıran işaret.
+/// The marker that separates the save name from the timestamp in a backup
+/// folder name.
 pub const BACKUP_MARKER: &str = "_backup_";
 
-/// Zaman damgası biçimi.
+/// The timestamp format.
 ///
-/// Üretim ([`timestamp_suffix`]) ve ayrıştırma ([`parse_backup_name`]) tek
-/// yerden beslensin diye sabit: ikisi ayrışırsa alınan yedekler kendi
-/// geçmişlerinde görünmez olurdu.
+/// A constant so both generation ([`timestamp_suffix`]) and parsing
+/// ([`parse_backup_name`]) are fed from the one place: if the two drifted
+/// apart, backups already taken would become invisible in their own history.
 const TIMESTAMP_FORMAT: &str = "%Y.%m.%d-%H.%M.%S";
 
-/// Yedek ve dışa aktarmanın paylaştığı zaman damgası — ikisi birbirinden
-/// ayrışamasın diye tek yerde.
+/// The timestamp shared by backup and export — kept in one place so the two
+/// can't drift apart.
 ///
-/// Yerel saat kasıtlı: dosya adı kullanıcının saatini taşımalı. `chrono::Local`
-/// tercih edildi çünkü `time` crate'inin `now_local()` fonksiyonu Unix'te çok
-/// iş parçacıklı süreçlerde `IndeterminateOffset` ile başarısız oluyor — ve bu
-/// uygulama işlemleri çalışan iş parçacıklarında koşturuyor.
+/// Local time is deliberate: the file name should carry the user's clock.
+/// `chrono::Local` was chosen because the `time` crate's `now_local()`
+/// function fails with `IndeterminateOffset` on Unix in multi-threaded
+/// processes — and this app runs operations on worker threads.
+#[must_use]
 pub fn timestamp_suffix() -> String {
     chrono::Local::now().format(TIMESTAMP_FORMAT).to_string()
 }
 
-/// Çözümlenmiş bir yedek klasörü adı.
+/// A parsed backup folder name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupName {
-    /// Yedeği alınan save'in adı.
+    /// The name of the save the backup was taken from.
     pub save: String,
-    /// Yedeğin alındığı an (yerel saat).
+    /// The moment the backup was taken (local time).
     pub taken_at: chrono::NaiveDateTime,
-    /// Aynı saniyede ikinci bir yedek alındıysa [`unique_path`]'in eklediği sayaç.
+    /// The counter [`unique_path`] appends if a second backup was taken in
+    /// the same second.
     pub counter: Option<u64>,
 }
 
-/// `<save>_backup_<zaman damgası>` biçimindeki bir klasör adını çözer.
+/// Parses a folder name of the form `<save>_backup_<timestamp>`.
 ///
-/// Yedekler save'lerle aynı klasörde duruyor (oyun onları save olarak görebilsin
-/// ve eski sürümlerin yedekleri öksüz kalmasın diye), dolayısıyla arayüzün
-/// ikisini birbirinden ayırmasının tek yolu ad.
+/// Backups sit in the same folder as saves (so the game can see them as
+/// saves, and so backups of old versions don't get orphaned), so the name is
+/// the UI's only way to tell the two apart.
 ///
-/// **Zaman damgasının ayrıştırılabilmesi şart.** Yalnızca `_backup_` aramak,
-/// gerçekten `Kasım_backup_denemesi` adını taşıyan bir save'i yedek sayardı ve
-/// kullanıcının save'i listeden kaybolurdu.
+/// **The timestamp must be parseable.** Just searching for `_backup_` would
+/// count a save genuinely named `November_backup_attempt` as a backup, and
+/// the user's save would vanish from the list.
 ///
-/// Ayırıcı **sondan** aranıyor: `A_backup_B_backup_<damga>` adında save `A_backup_B`'dir.
+/// The separator is searched for **from the end**: for the name
+/// `A_backup_B_backup_<stamp>`, the save is `A_backup_B`.
+#[must_use]
 pub fn parse_backup_name(dir_name: &str) -> Option<BackupName> {
     use chrono::NaiveDateTime;
 
@@ -93,7 +104,8 @@ pub fn parse_backup_name(dir_name: &str) -> Option<BackupName> {
         return None;
     }
 
-    // Sayaçsız hâl. Zaman damgası `_` içermediği için önce bunu denemek güvenli.
+    // The no-counter case. Since the timestamp doesn't contain `_`, it's
+    // safe to try this first.
     if let Ok(taken_at) = NaiveDateTime::parse_from_str(rest, TIMESTAMP_FORMAT) {
         return Some(BackupName {
             save: save.to_owned(),
@@ -102,7 +114,7 @@ pub fn parse_backup_name(dir_name: &str) -> Option<BackupName> {
         });
     }
 
-    // `<damga>_<sayaç>` hâli.
+    // The `<stamp>_<counter>` case.
     let (stamp, tail) = rest.rsplit_once('_')?;
     let counter = tail.parse::<u64>().ok()?;
     let taken_at = NaiveDateTime::parse_from_str(stamp, TIMESTAMP_FORMAT).ok()?;
@@ -113,27 +125,34 @@ pub fn parse_backup_name(dir_name: &str) -> Option<BackupName> {
     })
 }
 
-/// Bir yolun dizin mi dosya mı olduğu. [`unique_path`] için gerekli.
+/// Whether a path is a directory or a file. Needed by [`unique_path`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathKind {
     Dir,
     File,
 }
 
-/// `path`'i, doluysa `path_2` / `path_3` ... biçiminde boş bir adı döndürür.
+/// Returns `path` if it's free, or an empty name in the form `path_2` /
+/// `path_3` ... if it's taken.
 ///
-/// Zaman damgasının çözünürlüğü bir saniye, dolayısıyla aynı saniyede alınan iki
-/// yedek aksi halde çakışırdı.
+/// The timestamp's resolution is one second, so two backups taken in the
+/// same second would otherwise collide.
 ///
-/// **Python'dan bilinçli sapma.** Orada `os.path.splitext` kullanılıyor ve o da
-/// *son* noktadan bölüyor. Yedek klasörü adı `SaveA_backup_2026.08.16-14.30.00`
-/// biçiminde olduğu için çakışmada `SaveA_backup_2026.08.16-14.30_2.00` gibi
-/// bozuk bir ad üretiliyordu. Burada uzantı ayrıştırması yalnızca dosyalarda
-/// yapılır; zip adlandırması Python ile birebir aynı kalır.
-pub fn unique_path(path: impl Into<PathBuf>, kind: PathKind) -> PathBuf {
+/// **Deliberate deviation from Python.** There, `os.path.splitext` is used,
+/// and it splits on the *last* dot. Since a backup folder name looks like
+/// `SaveA_backup_2026.08.16-14.30.00`, a collision produced a mangled name
+/// like `SaveA_backup_2026.08.16-14.30_2.00`. Here, extension parsing only
+/// happens for files; zip naming stays byte-for-byte the same as Python.
+///
+/// # Errors
+///
+/// Returns [`OpError::NoUniqueName`] if a million consecutively numbered
+/// candidates (`_2` through `_1_000_001`) are all already taken — a bound no
+/// real save directory reaches.
+pub fn unique_path(path: impl Into<PathBuf>, kind: PathKind) -> Result<PathBuf, OpError> {
     let path = path.into();
     if !path.exists() {
-        return path;
+        return Ok(path);
     }
 
     let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -145,24 +164,29 @@ pub fn unique_path(path: impl Into<PathBuf>, kind: PathKind) -> PathBuf {
 
     let (stem, extension) = match kind {
         PathKind::Dir => (name.as_str(), ""),
-        // `rfind` yerine `i > 0` koşulu: ".bashrc" tümüyle isimdir, uzantı değil.
-        // Python'un splitext'i de böyle davranır.
+        // The `i > 0` condition instead of just `rfind`: ".bashrc" is
+        // entirely a name, not an extension. Python's splitext behaves the
+        // same way.
         PathKind::File => match name.rfind('.') {
             Some(index) if index > 0 => (&name[..index], &name[index..]),
             _ => (name.as_str(), ""),
         },
     };
 
-    (2u64..)
+    // Upper bound is a formality: no real save directory ever collides a
+    // million times over. Bounding the range (instead of `2u64..`) keeps the
+    // iterator provably finite without changing behaviour below that bound.
+    (2u64..1_000_002)
         .map(|counter| parent.join(format!("{stem}_{counter}{extension}")))
         .find(|candidate| !candidate.exists())
-        .expect("sayaç sınırsız")
+        .ok_or(OpError::NoUniqueName { path })
 }
 
-/// Düşerken hedefi silen nöbetçi.
+/// A guard that deletes the target when dropped.
 ///
-/// Python `try/except BaseException: rmtree(); raise` yazıyordu. RAII bundan
-/// üstün: erken `?` dönüşünde de, panikte de çalışır ve çağrı yerinde unutulamaz.
+/// Python wrote `try/except BaseException: rmtree(); raise`. RAII is
+/// superior to that: it works on an early `?` return as well as on panic,
+/// and it can't be forgotten at the call site.
 struct CleanupGuard {
     path: PathBuf,
     kind: PathKind,
@@ -188,8 +212,9 @@ impl Drop for CleanupGuard {
         if !self.armed {
             return;
         }
-        // Temizlik sırasındaki hata yutulur: zaten bir başarısızlığı ele alıyoruz,
-        // onun üstüne ikinci bir hata bindirmek kullanıcıya bir şey kazandırmaz.
+        // An error during cleanup is swallowed: we're already handling a
+        // failure, stacking a second error on top of it wouldn't gain the
+        // user anything.
         let _ = match self.kind {
             PathKind::Dir => fs::remove_dir_all(&self.path),
             PathKind::File => fs::remove_file(&self.path),
@@ -197,7 +222,7 @@ impl Drop for CleanupGuard {
     }
 }
 
-/// `walkdir` hatasını yol bilgisiyle `OpError`'a çevirir.
+/// Converts a `walkdir` error into an `OpError` with path information.
 fn walk_error(root: &Path) -> impl Fn(walkdir::Error) -> OpError + use<'_> {
     move |err| {
         let path = err.path().unwrap_or(root).to_path_buf();
@@ -210,10 +235,10 @@ fn walk_error(root: &Path) -> impl Fn(walkdir::Error) -> OpError + use<'_> {
     }
 }
 
-/// Ağacı gezip dosyaları döndürür.
+/// Walks the tree and returns the files.
 ///
-/// `sort_by_file_name`: ilerleme bildirimi ve testler deterministik olsun.
-/// Sembolik bağlar izlenmez (walkdir varsayılanı), Python'un `os.walk`'ı gibi.
+/// `sort_by_file_name`: so progress reporting and tests are deterministic.
+/// Symlinks are not followed (walkdir's default), like Python's `os.walk`.
 fn walk_files(root: &Path) -> Result<Vec<PathBuf>, OpError> {
     let mut found = Vec::new();
     for entry in WalkDir::new(root).sort_by_file_name() {
@@ -225,16 +250,16 @@ fn walk_files(root: &Path) -> Result<Vec<PathBuf>, OpError> {
     Ok(found)
 }
 
-/// `shutil.copy2` paritesi için değişiklik zamanını taşır.
+/// Carries over the modification time, for `shutil.copy2` parity.
 ///
-/// `fs::copy` izin bitlerini kopyalar ama mtime'ı kopyalamaz. Başarısızlık
-/// **yedeği düşürmez**: içeriği doğru ama zaman damgası yanlış bir yedek, hiç
-/// yedek olmamasından çok daha iyidir. Windows'ta salt-okunur bir kaynağın
-/// kopyası da salt-okunur olur ve mtime yazımı reddedilir; o durumda bayrak
-/// geçici olarak kaldırılıp geri konur.
+/// `fs::copy` copies permission bits but not mtime. Failure **doesn't fail
+/// the backup**: a backup with correct content but a wrong timestamp is far
+/// better than no backup at all. On Windows, a copy of a read-only source is
+/// also read-only, and the mtime write is rejected; in that case the flag is
+/// temporarily cleared and restored.
 ///
-/// Zaman damgası parametre olarak geliyor, kaynaktan yeniden okunmuyor: gezinme
-/// sırasında `walkdir` o `stat` çağrısını zaten yapmış durumda.
+/// The timestamp comes in as a parameter, it's not re-read from the source:
+/// `walkdir` has already made that `stat` call during the walk.
 fn apply_mtime(source: &Path, target: &Path, mtime: filetime::FileTime) {
     if filetime::set_file_mtime(target, mtime).is_ok() {
         return;
@@ -243,15 +268,19 @@ fn apply_mtime(source: &Path, target: &Path, mtime: filetime::FileTime) {
         return;
     }
 
-    log::warn!("Değişiklik zamanı taşınamadı: {source:?} -> {target:?}");
+    log::warn!(
+        "Değişiklik zamanı taşınamadı: {} -> {}",
+        source.display(),
+        target.display()
+    );
 }
 
-/// Salt-okunur bayrağını geçici olarak kaldırıp mtime'ı yeniden dener.
+/// Temporarily clears the read-only flag and retries the mtime write.
 ///
-/// Yalnızca Windows'ta derlenir. Unix'te `set_readonly(false)` dosyayı **herkese
-/// yazılabilir** yapar (clippy `permissions_set_readonly_false` bunu haklı olarak
-/// uyarıyor) ve zaten gereksizdir: orada mtime yazmak için dosyanın yazma izni
-/// değil, sahipliği aranır.
+/// Only compiled on Windows. On Unix, `set_readonly(false)` makes the file
+/// **world-writable** (clippy's `permissions_set_readonly_false` rightly
+/// warns about this), and it's unnecessary there anyway: writing mtime on
+/// Unix requires ownership of the file, not write permission.
 #[cfg(windows)]
 fn retry_without_readonly(target: &Path, mtime: filetime::FileTime) -> bool {
     let Ok(metadata) = fs::metadata(target) else {
@@ -269,7 +298,8 @@ fn retry_without_readonly(target: &Path, mtime: filetime::FileTime) -> bool {
 
     let succeeded = filetime::set_file_mtime(target, mtime).is_ok();
 
-    // Bayrağı geri koy: kopya kaynağıyla aynı izinlere sahip kalmalı.
+    // Restore the flag: the copy should keep the same permissions as the
+    // source.
     if let Ok(metadata) = fs::metadata(target) {
         let mut permissions = metadata.permissions();
         permissions.set_readonly(true);
@@ -283,14 +313,14 @@ fn retry_without_readonly(_target: &Path, _mtime: filetime::FileTime) -> bool {
     false
 }
 
-/// Çok save'li bir işlemde ilerlemeyi **save sayısı** üzerinden bildirir.
+/// Reports progress for a multi-save operation in terms of **save count**.
 ///
-/// Dosya sayısı üzerinden bildirmek için bütün save'lerin önden gezilmesi
-/// gerekirdi ve bu, işin başında uzun bir sessizlik demek olurdu. Save
-/// granülerliği hem anlaşılır ("3 / 7") hem de bedava.
+/// Reporting by file count would require walking every save upfront, which
+/// would mean a long silence at the start of the job. Save-level granularity
+/// is both understandable ("3 / 7") and free.
 ///
-/// İptal içteki her `tick` çağrısında kontrol edilmeye devam ediyor: sarmalayıcı
-/// çağrıyı olduğu gibi asıl sink'e iletiyor.
+/// Cancellation is still checked on every inner `tick` call: the wrapper
+/// forwards the call to the underlying sink unchanged.
 struct PerSave<'a> {
     inner: &'a dyn ProgressSink,
     done: u64,
@@ -303,11 +333,17 @@ impl ProgressSink for PerSave<'_> {
     }
 }
 
-/// Birden çok save'i sırayla kopyalar.
+/// Copies several saves in sequence.
 ///
-/// Yarıda kesilirse o ana kadar tamamlanmış yedekler **kalır**: her biri kendi
-/// başına geçerli bir yedektir ve silmek kullanıcıya bir şey kazandırmaz.
-/// Yarım kalan tek kopyayı `copy_save`'in kendi nöbetçisi topluyor.
+/// If interrupted, backups completed up to that point **stay**: each one is
+/// a valid backup on its own, and deleting them wouldn't gain the user
+/// anything. The one incomplete copy is cleaned up by `copy_save`'s own
+/// guard.
+///
+/// # Errors
+///
+/// Returns an error if the sink reports cancellation or if any single
+/// `copy_save` call fails (see its own `# Errors`).
 pub fn copy_saves(pairs: &[(PathBuf, PathBuf)], sink: &dyn ProgressSink) -> Result<(), OpError> {
     let total = pairs.len() as u64;
     for (index, (source, destination)) in pairs.iter().enumerate() {
@@ -326,7 +362,12 @@ pub fn copy_saves(pairs: &[(PathBuf, PathBuf)], sink: &dyn ProgressSink) -> Resu
     Ok(())
 }
 
-/// Birden çok save'i sırayla siler.
+/// Deletes several saves in sequence.
+///
+/// # Errors
+///
+/// Returns an error if any single `delete_save` call fails (see its own
+/// `# Errors`).
 pub fn delete_saves(sources: &[PathBuf], sink: &dyn ProgressSink) -> Result<(), OpError> {
     let total = sources.len() as u64;
     for (index, source) in sources.iter().enumerate() {
@@ -343,25 +384,27 @@ pub fn delete_saves(sources: &[PathBuf], sink: &dyn ProgressSink) -> Result<(), 
     Ok(())
 }
 
-/// Bir save dizinini kopyalar.
+/// Copies a save directory.
 ///
-/// İptalde veya hatada yarım kalan hedef silinir. Geride bırakmak, save
-/// klasörüne yarım kopyalanmış bir dizin koymak demektir ve uygulama (ile oyun)
-/// onu gerçek bir save gibi listeler.
-/// İptal kontrolü ile bayt bütçesinin dinlendiği parça boyutu.
+/// On cancellation or error, the incomplete destination is deleted. Leaving
+/// it behind would mean putting a half-copied directory into the save
+/// folder, and the app (and the game) would list it as a real save.
+/// The chunk size at which cancellation checking and the byte budget are
+/// polled.
 ///
-/// `io::copy` bir akışı sonuna kadar kesintisiz kopyalar; yüzlerce megabaytlık
-/// tek bir bölge dosyasında "İptal" o dosya bitene kadar yanıt vermiyordu.
-/// 1 MiB, verimi düşürmeyecek kadar büyük, iptal gecikmesini hissettirmeyecek
-/// kadar küçük.
+/// `io::copy` copies a stream through to the end without interruption; for a
+/// single region file of hundreds of megabytes, "Cancel" wouldn't respond
+/// until that file finished. 1 MiB is large enough not to hurt throughput,
+/// small enough not to make the cancellation delay noticeable.
 const CANCEL_CHUNK: u64 = 1024 * 1024;
 
-/// Parça parça kopyalar; her parçada iptali dinler ve `limit`'ten bir fazlasından
-/// çoğunu yazmaz.
+/// Copies in chunks; listens for cancellation on every chunk and never
+/// writes more than one byte past `limit`.
 ///
-/// `limit` sınır yoksa `u64::MAX` verilir. Dönen değer yazılan bayt sayısı;
-/// `limit`'i aşıp aşmadığına çağıran karar verir — böylece bu yardımcı hem
-/// bütçesiz (dışa aktarma) hem bütçeli (içe aktarma) kullanılabiliyor.
+/// `limit` is `u64::MAX` when there is no limit. The return value is the
+/// number of bytes written; the caller decides whether it exceeds `limit` —
+/// this lets the helper be used both without a budget (export) and with one
+/// (import).
 fn copy_chunked(
     reader: &mut impl io::Read,
     writer: &mut impl io::Write,
@@ -370,8 +413,8 @@ fn copy_chunked(
     limit: u64,
     error_path: &Path,
 ) -> Result<u64, OpError> {
-    // Bir fazlası: taşmanın olup olmadığı ancak sınırın ötesini okumaya
-    // çalışarak anlaşılır.
+    // One more: whether it overflows can only be known by attempting to read
+    // past the limit.
     let ceiling = limit.saturating_add(1);
     let mut written = 0u64;
 
@@ -381,7 +424,7 @@ fn copy_chunked(
             .map_err(OpError::io(error_path))?;
         written += copied;
         if copied < want {
-            break; // kaynak bitti
+            break; // source is exhausted
         }
         sink.tick(progress.0, progress.1)?;
     }
@@ -389,16 +432,29 @@ fn copy_chunked(
     Ok(written)
 }
 
-/// Kopyalanacak bir dosya: kaynağa göre yolu ve gezinmede okunan mtime'ı.
+/// A file to be copied: its path relative to the source, and the mtime read
+/// during the walk.
 ///
-/// Yalnızca **göreli** yol saklanıyor; mutlak yol `source.join(...)` ile
-/// kuruluyor. Girdi başına iki `PathBuf` tutmak, on binlerce dosyalı bir save'de
-/// gereksiz onlarca MB demekti.
+/// Only the **relative** path is stored; the absolute path is built with
+/// `source.join(...)`. Keeping two `PathBuf`s per entry would mean dozens of
+/// unnecessary MB for a save with tens of thousands of files.
 struct PendingCopy {
     relative: PathBuf,
     mtime: Option<filetime::FileTime>,
 }
 
+/// Copies a save directory tree from `source` to `destination`.
+///
+/// # Errors
+///
+/// Returns an error if the destination directory tree cannot be created, if
+/// walking `source` fails, if a file cannot be copied, or if the sink
+/// reports cancellation.
+///
+/// # Panics
+///
+/// Panics if `walkdir` yields an entry outside `source` — it never does in
+/// practice, since it only descends from `source` itself.
 pub fn copy_save(
     source: &Path,
     destination: &Path,
@@ -407,15 +463,16 @@ pub fn copy_save(
     let guard = CleanupGuard::arm(destination, PathKind::Dir);
     fs::create_dir_all(destination).map_err(OpError::io(destination))?;
 
-    // **Tek gezinme.** Eskiden ağaç iki kez geziliyordu (bir dosyalar, bir de boş
-    // dizinler korunsun diye dizinler) ve her dosya için ayrıca
-    // `create_dir_all(parent)` ile `fs::metadata` çağrılıyordu. Ölçüm (20.000
-    // dosya, NVMe): 991 ms → 877 ms; `create_dir_all` 20.400 → 401, gereksiz
-    // `metadata` 20.000 → 0.
+    // **Single walk.** The tree used to be walked twice (once for files,
+    // once for directories so empty ones are preserved), and
+    // `create_dir_all(parent)` plus `fs::metadata` were called separately
+    // for every file too. Measured (20,000 files, NVMe): 991 ms → 877 ms;
+    // `create_dir_all` 20,400 → 401, unnecessary `metadata` 20,000 → 0.
     //
-    // Dizinler görüldükleri anda oluşturuluyor. `walkdir` üstten alta ilerlediği
-    // için üst dizin zaten önce geliyor, ama yine de `create_dir_all`
-    // kullanılıyor: sıraya yaslanmayan kod, sıralama değişirse sessizce bozulmaz.
+    // Directories are created as soon as they're seen. Since `walkdir`
+    // proceeds top-down, the parent directory already comes first anyway,
+    // but `create_dir_all` is still used: code that doesn't lean on
+    // ordering doesn't silently break if the order changes.
     let mut files: Vec<PendingCopy> = Vec::new();
     for entry in WalkDir::new(source).sort_by_file_name() {
         let entry = entry.map_err(walk_error(source))?;
@@ -458,7 +515,7 @@ pub fn copy_save(
     Ok(())
 }
 
-/// Geri yükleme yarıda kalırsa eski save'i yerine koyan nöbetçi.
+/// A guard that restores the old save if the restore is interrupted midway.
 struct RestoreGuard {
     save: PathBuf,
     safety: PathBuf,
@@ -476,25 +533,31 @@ impl Drop for RestoreGuard {
         if !self.armed {
             return;
         }
-        // Yarım kalan kopya silinir, sonra eski save adına geri döner. İkisi de
-        // başarısız olabilir; o durumda kullanıcının verisi hâlâ `safety`
-        // adındaki klasörde duruyor — kayıp yok, yalnızca adı değişik.
+        // The incomplete copy is removed, then it's renamed back to the old
+        // save name. Either step can fail; in that case the user's data
+        // still sits in the folder named `safety` — nothing is lost, only
+        // the name is different.
         let _ = fs::remove_dir_all(&self.save);
         let _ = fs::rename(&self.safety, &self.save);
     }
 }
 
-/// Bir yedeği save'in üzerine geri yükler.
+/// Restores a backup over the save.
 ///
-/// **Yıkıcı değil.** Mevcut save silinmez; `safety` adına **yeniden adlandırılır**
-/// ve böylece geçmişte yeni bir yedek olarak görünür. Kopyalamak yerine yeniden
-/// adlandırmak anlıktır, diski iki katına çıkarmaz ve başarısızlıkta geri
-/// alınabilir — üç özellik de bir yedekleme aracında kopyalamaya tercih edilir.
-/// `safety` aynı map klasöründe olduğu için yeniden adlandırma hep aynı dosya
-/// sisteminde kalır.
+/// **Not destructive.** The existing save isn't deleted; it's **renamed** to
+/// `safety`, so it shows up in history as a new backup. Renaming instead of
+/// copying is instant, doesn't double the disk usage, and can be undone on
+/// failure — all three properties are preferable to copying in a backup
+/// tool. Since `safety` sits in the same map folder, the rename always stays
+/// on the same file system.
 ///
-/// Yanlış yedeği geri yükleyen kullanıcı, işlemden önceki hâle geçmişteki yeni
-/// kayıttan dönebilir.
+/// A user who restores the wrong backup can get back to the state before
+/// the operation via the new entry that just appeared in history.
+///
+/// # Errors
+///
+/// Returns an error if `save` cannot be renamed to `safety`, or if copying
+/// `backup` over `save` afterwards fails (see [`copy_save`]'s `# Errors`).
 pub fn restore_save(
     backup: &Path,
     save: &Path,
@@ -513,20 +576,24 @@ pub fn restore_save(
     Ok(())
 }
 
-/// Bir save'in yedeklerinden en yeni `keep` tanesini bırakır, kalanını siler.
+/// Keeps the newest `keep` backups of a save, deletes the rest.
 ///
-/// Otomatik yedekleme için: aralıksız çalışan bir zamanlayıcı, budama olmadan
-/// diski doldurur.
+/// For auto-backup: a scheduler that runs continuously without pruning would
+/// fill up the disk.
 ///
-/// Silinen yedek sayısını döndürür. Tek bir yedeğin silinememesi işlemi
-/// düşürmez — budama bir bakım işi, yedeklemenin kendisi değil; hata günlüğe
-/// yazılır ve kalanlarla devam edilir.
+/// Returns the number of backups removed. A single backup failing to delete
+/// doesn't fail the operation — pruning is a maintenance task, not the
+/// backup itself; the error is logged and the rest continue.
+///
+/// # Errors
+///
+/// Returns an error if `map_dir` cannot be read.
 pub fn prune_backups(map_dir: &Path, save: &str, keep: usize) -> Result<usize, OpError> {
     let entries = fs::read_dir(map_dir).map_err(OpError::io(map_dir))?;
 
     let mut found: Vec<(PathBuf, BackupName)> = entries
         .flatten()
-        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             let parsed = parse_backup_name(&name)?;
@@ -538,36 +605,40 @@ pub fn prune_backups(map_dir: &Path, save: &str, keep: usize) -> Result<usize, O
         return Ok(0);
     }
 
-    // Yeniden eskiye; baştaki `keep` tanesi kalıyor.
+    // Newest to oldest; the first `keep` entries stay.
     found.sort_by_key(|(_, parsed)| std::cmp::Reverse((parsed.taken_at, parsed.counter)));
 
     let mut removed = 0;
     for (path, _) in found.into_iter().skip(keep) {
         match fs::remove_dir_all(&path) {
             Ok(()) => removed += 1,
-            Err(error) => log::warn!("Eski yedek silinemedi {path:?}: {error}"),
+            Err(error) => log::warn!("Eski yedek silinemedi {}: {error}", path.display()),
         }
     }
     Ok(removed)
 }
 
-/// Bir save dizinini siler.
+/// Deletes a save directory.
 ///
-/// Bilerek iptal edilebilir değil: yarıda durmak kısmen silinmiş bir save
-/// bırakır ve bu, işi bitirmekten daha kötüdür.
+/// Deliberately not cancellable: stopping partway would leave behind a
+/// partially deleted save, which is worse than finishing the job.
+///
+/// # Errors
+///
+/// Returns an error if `source` cannot be removed.
 pub fn delete_save(source: &Path, sink: &dyn ProgressSink) -> Result<(), OpError> {
     fs::remove_dir_all(source).map_err(OpError::io(source))?;
-    // İptal edilemeyen bir işlemde `tick`'in iptal sinyali anlamsız; yalnızca
-    // ilerleme bildirmek için çağrılıyor.
+    // In an operation that can't be cancelled, `tick`'s cancellation signal
+    // is meaningless; it's called only to report progress.
     let _ = sink.tick(1, 1);
     Ok(())
 }
 
-/// Zip girdi adı: her platformda `/` ile ayrılmalı.
+/// Zip entry name: must be separated by `/` on every platform.
 ///
-/// Windows'ta `Path` bileşenleri `\` ile birleşir ve öyle yazılan bir arşiv
-/// Linux/macOS'ta tek bir uzun dosya adı gibi görünür. Python'un
-/// `zipfile.write`'ı bu dönüşümü kendiliğinden yapıyordu.
+/// On Windows, `Path` components join with `\`, and an archive written that
+/// way shows up on Linux/macOS as a single long file name. Python's
+/// `zipfile.write` performed this conversion automatically.
 fn zip_entry_name(relative: &Path) -> String {
     relative
         .components()
@@ -576,7 +647,12 @@ fn zip_entry_name(relative: &Path) -> String {
         .join("/")
 }
 
-/// Bir save dizinini zip'ler.
+/// Zips a save directory.
+///
+/// # Errors
+///
+/// Returns an error if walking `source` fails, or if writing the zip fails
+/// (see [`export_saves`]'s `# Errors`).
 pub fn export_save(
     source: &Path,
     zip_path: &Path,
@@ -591,21 +667,34 @@ pub fn export_save(
     )
 }
 
-/// Birden çok save'i **tek** zip'e koyar; her save arşivin kökünde ayrı bir dal.
+/// Puts several saves into a **single** zip; each save is a separate branch
+/// at the archive's root.
 ///
-/// Çok köklü arşiv içe aktarma tarafında ek iş istemiyor: [`archive_conflicts`]
-/// zaten **her** üst düzey girdiyi kontrol ediyor.
+/// A multi-root archive requires no extra work on the import side:
+/// [`archive_conflicts`] already checks **every** top-level entry.
+///
+/// # Errors
+///
+/// Returns an error if walking any `sources` entry fails, if the zip file
+/// cannot be created or written, or if the sink reports cancellation.
+///
+/// # Panics
+///
+/// Panics if `walkdir` yields a path outside its own base directory — it
+/// never does in practice, since it only descends from that directory.
 pub fn export_saves(
     sources: &[PathBuf],
     zip_path: &Path,
     compression_level: i64,
     sink: &dyn ProgressSink,
 ) -> Result<(), OpError> {
-    // Bütün dosyalar önden toplanıyor: ilerleme oranı ancak toplam bilindiğinde
-    // anlamlı ve bu gezinme, sıkıştırmanın yanında ölçülemeyecek kadar ucuz.
+    // All files are collected upfront: the progress ratio is only
+    // meaningful once the total is known, and this walk is immeasurably
+    // cheap next to the compression itself.
     let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
     for source in sources {
-        // Arşivin kökünde save adının kalması için bir üst dizinden göreceleştiriyoruz.
+        // We make paths relative to the parent directory so the save name
+        // stays at the archive's root.
         let base = source.parent().unwrap_or(source);
         for path in walk_files(source)? {
             let relative = path
@@ -630,8 +719,9 @@ pub fn export_saves(
 
         writer.start_file(zip_entry_name(relative), options)?;
         let mut input = fs::File::open(path).map_err(OpError::io(path))?;
-        // Akışla kopyalanır: büyük bir bölge dosyası belleğe alınmaz. Parçalı
-        // olması iptalin dosya ortasında da yanıt vermesini sağlıyor.
+        // Copied as a stream: a large region file is never loaded into
+        // memory. Being chunked lets cancellation respond even in the
+        // middle of a file.
         copy_chunked(&mut input, &mut writer, sink, (done, total), u64::MAX, path)?;
     }
 
@@ -640,15 +730,17 @@ pub fn export_saves(
     Ok(())
 }
 
-/// Açık bir arşivdeki üst düzey adlardan `target_dir` içinde zaten var olanlar.
+/// The top-level names in an already-open archive that already exist inside
+/// `target_dir`.
 ///
-/// **Her** üst düzey girdi kontrol edilir. Yalnızca ilkine bakmak (Python'un ilk
-/// hali böyleydi), çok köklü bir arşivin ya da ilk girdisi serbest bir dosya olan
-/// arşivin var olan save'lerin üzerine uyarısız yazmasına izin veriyordu.
+/// **Every** top-level entry is checked. Looking only at the first one (as
+/// the original Python did) let a multi-root archive, or an archive whose
+/// first entry was a loose file, overwrite existing saves without warning.
 ///
-/// Yol değil **açık arşiv** alıyor: hem [`archive_conflicts`] hem [`import_save`]
-/// aynı mantığı kullansın diye, ve daha önemlisi `import_save` kontrolü kendi
-/// tuttuğu tanıtıcı üzerinden yapabilsin diye — bkz. oradaki açıklama.
+/// Takes an **already-open archive**, not a path: so both
+/// [`archive_conflicts`] and [`import_save`] use the same logic, and more
+/// importantly so `import_save`'s check can operate on the handle it
+/// already holds — see the explanation there.
 fn conflicts_in<R: io::Read + io::Seek>(
     archive: &zip::ZipArchive<R>,
     target_dir: &Path,
@@ -672,13 +764,14 @@ fn conflicts_in<R: io::Read + io::Seek>(
         .collect()
 }
 
-/// Bileşen sıradan bir ad mı — `..`, `.`, kök ya da sürücü harfi değil.
+/// Whether a component is an ordinary name — not `..`, `.`, a root, or a
+/// drive letter.
 ///
-/// Çakışma taramasının bunu elemesi şart. `..` ile başlayan bir girdide
-/// `target_dir.join("..")` **her zaman** var olduğu için, hedefin dışına çıkmaya
-/// çalışan her arşiv yanıltıcı bir "çakışma" hatasına dönüşürdü. Kaçış denemesi
-/// bir çakışma değil güvenlik hatasıdır; `import_save` içindeki `enclosed_name()`
-/// onu kendi adıyla reddediyor.
+/// The conflict scan must filter these out. Since `target_dir.join("..")`
+/// **always** exists for an entry starting with `..`, every archive trying
+/// to escape the target would turn into a misleading "conflict" error. An
+/// escape attempt is a security error, not a conflict; `enclosed_name()`
+/// inside `import_save` rejects it under its own name.
 fn is_plain_component(component: &str) -> bool {
     matches!(
         Path::new(component).components().next(),
@@ -686,28 +779,36 @@ fn is_plain_component(component: &str) -> bool {
     )
 }
 
-/// Arşivdeki üst düzey adlardan `target_dir` içinde zaten var olanlar.
+/// The top-level names in the archive that already exist inside `target_dir`.
 ///
-/// Arayüzün ön kontrolü: ilerleme penceresi açılmadan, kullanıcıya çakışan
-/// adları gösterebilmek için. Çıkarmanın güvenliği buna **dayanmaz**;
-/// [`import_save`] aynı kontrolü kendisi de yapar.
+/// The UI's up-front check: so it can show the user the clashing names
+/// before the progress window even opens. Extraction's safety does **not**
+/// depend on this; [`import_save`] performs the same check itself.
+///
+/// # Errors
+///
+/// Returns an error if `zip_path` cannot be opened or is not a valid zip
+/// archive.
 pub fn archive_conflicts(zip_path: &Path, target_dir: &Path) -> Result<Vec<String>, OpError> {
     let file = fs::File::open(zip_path).map_err(OpError::io(zip_path))?;
     let archive = zip::ZipArchive::new(io::BufReader::new(file))?;
     Ok(conflicts_in(&archive, target_dir))
 }
 
-/// Yeni oluşturulan üst düzey girdileri, işlem yarıda kalırsa geri alan nöbetçi.
+/// A guard that rolls back the newly created top-level entries if the
+/// operation is interrupted midway.
 ///
-/// Bu **güvenli**, çünkü [`import_save`] çıkarmaya başlamadan önce çakışma
-/// kontrolünü kendi açtığı arşiv üzerinde yapar: hedefte çakışan bir üst düzey ad
-/// olmadığı garanti, dolayısıyla sildiğimiz her şey bu işlemin kendi ürettiği şeydir.
+/// This is **safe**, because [`import_save`] runs the conflict check on the
+/// archive handle it opens itself, before extraction begins: it's guaranteed
+/// that no top-level name in the target clashes, so everything we delete is
+/// something this operation itself produced.
 ///
-/// Kontrol bilerek `import_save`'in içinde. Önceden yalnızca çağıranın
-/// [`archive_conflicts`]'i çağırmış olmasına güveniliyordu; kontrolü atlayan bir
-/// çağıran, bir hata anında bu nöbetçinin kullanıcının **var olan** save'lerini
-/// silmesine yol açardı. Ön koşul artık yorumla değil yapıyla korunuyor —
-/// [`ProgressSink`]'in ilerleme ile iptali birleştirmesiyle aynı gerekçe.
+/// The check is deliberately inside `import_save`. Previously it relied on
+/// the caller having already called [`archive_conflicts`]; a caller that
+/// skipped the check would, on an error, cause this guard to delete the
+/// user's **existing** saves. The precondition is now enforced by structure,
+/// not by a comment — the same rationale as [`ProgressSink`] merging
+/// progress with cancellation.
 struct RollbackGuard {
     target_dir: PathBuf,
     roots: std::collections::BTreeSet<String>,
@@ -751,14 +852,21 @@ impl Drop for RollbackGuard {
     }
 }
 
-/// Bir arşivi doğruladıktan sonra `target_dir` içine açar.
+/// Extracts an archive into `target_dir` after validating it.
 ///
-/// **Python'dan bilinçli sapma.** Orada CPython'un `ZipFile._extract_member`
-/// fonksiyonunun sürücü harflerini ve `..` bileşenlerini sessizce kırpmasına
-/// güveniliyordu; kaçmaya çalışan bir girdi sessizce hedefin içine düşüyordu.
-/// `enclosed_name()` böyle bir girdide `None` döndürür ve biz arşivi
-/// reddediyoruz: bozuk ya da kötü niyetli bir arşivin kullanıcıdan gizlenmesi
-/// için bir neden yok.
+/// **Deliberate deviation from Python.** There, it relied on `CPython`'s
+/// `ZipFile._extract_member` silently stripping drive letters and `..`
+/// components; an entry trying to escape would silently land inside the
+/// target anyway. `enclosed_name()` returns `None` for such an entry, and we
+/// reject the archive: there's no reason to hide a corrupt or malicious
+/// archive from the user.
+///
+/// # Errors
+///
+/// Returns an error if `zip_path` cannot be opened or is not a valid zip
+/// archive, if the archive is empty, if it declares or would write more than
+/// `max_bytes`, if an entry's name escapes `target_dir`, or if extraction
+/// fails.
 pub fn import_save(
     zip_path: &Path,
     target_dir: &Path,
@@ -772,28 +880,31 @@ pub fn import_save(
         return Err(OpError::EmptyArchive);
     }
 
-    // Çakışma kontrolü **bu fonksiyonun kendi tuttuğu** tanıtıcı üzerinden.
-    // Arayüz de ayrıca önden kontrol ediyor (ilerleme penceresi açılmadan hata
-    // gösterebilmek için), ama `RollbackGuard`'ın güvenliği artık o çağrının
-    // yapılmış olmasına dayanmıyor. Yan fayda: kontrol ile çıkarma arasında
-    // arşiv dosyası değiştirilemez — aradaki tanıtıcı açık kalıyor, oysa iki ayrı
-    // açılış arasında dosya takas edilebilirdi.
+    // The conflict check runs on **this function's own** handle. The UI
+    // also checks up front separately (so it can show an error before the
+    // progress window even opens), but `RollbackGuard`'s safety no longer
+    // depends on that call having been made. Side benefit: the archive file
+    // can't be swapped out between the check and extraction — the handle
+    // stays open in between, whereas the file could be replaced between two
+    // separate opens.
     let conflicts = conflicts_in(&archive, target_dir);
     if !conflicts.is_empty() {
         return Err(OpError::Conflicts(conflicts));
     }
 
-    // Ucuz eleme: arşivin **kendi bildirdiği** boyut. Asıl sınır aşağıda, gerçekten
-    // yazılan bayt üzerinden uygulanıyor — merkezi dizindeki boyut alanını arşivi
-    // üreten yazar ve yalan söyleyebilir.
+    // Cheap elimination: the archive's **own declared** size. The actual
+    // limit is enforced below, on the bytes really written — the size
+    // field in the central directory is written by whoever produced the
+    // archive, and it can lie.
     //
-    // `decompressed_size` toplamı bellekteki merkezi dizinden okur; hiç G/Ç
-    // yapmaz. Eskiden bu döngü her girdi için `by_index` çağırıyor, o da girdinin
-    // **yerel başlığına konumlanıp okuyordu** — 3.000 girdili bir arşivde 3.000
-    // fazladan `seek`+`read`, ölçülen ~5,4 ms (soğuk önbellekte çok daha fazla).
-    // Veri tanımlayıcısı kullanan bir girdi varsa `None` döner; o durumda eleme
-    // atlanır ve iş tümüyle aşağıdaki bütçeye kalır — güvenli, çünkü asıl sınır
-    // zaten orada.
+    // `decompressed_size`'s total is read from the in-memory central
+    // directory; it does no I/O at all. This loop used to call `by_index`
+    // for every entry, which **seeks to and reads the entry's local
+    // header** — 3,000 extra `seek`+`read` pairs for a 3,000-entry archive,
+    // measured at ~5.4 ms (much more on a cold cache). If any entry uses a
+    // data descriptor, this returns `None`; in that case the elimination is
+    // skipped and the job falls entirely to the budget below — safe,
+    // because the actual limit is already there.
     if let Some(declared) = archive.decompressed_size()
         && declared > u128::from(max_bytes)
     {
@@ -826,9 +937,10 @@ pub fn import_save(
         }
         let mut target = fs::File::create(&output).map_err(OpError::io(&output))?;
 
-        // Bütçe okumayı da durdurur, yani bomba diskte olduğu kadar işlemcide de
-        // sınırlanmış olur: `take` sarmalayıcısı açılmayı sınırın ötesine
-        // taşımıyor. Yarım kalan çıktıyı `RollbackGuard` topluyor.
+        // The budget stops the read too, so a bomb is bounded on the CPU as
+        // much as on disk: the `take` wrapper doesn't let extraction run
+        // past the limit. The incomplete output is cleaned up by
+        // `RollbackGuard`.
         let written = copy_chunked(
             &mut entry,
             &mut target,

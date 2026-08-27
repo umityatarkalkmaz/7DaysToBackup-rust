@@ -1,7 +1,8 @@
-//! `core::ops` için uçtan uca testler.
+//! End-to-end tests for `core::ops`.
 //!
-//! Python tarafındaki `tests/test_operations.py` dosyasının karşılığı. İki test
-//! bilerek Python'un iddiasının tersini doğrular; ilgili yerlerde belirtildi.
+//! The counterpart of `tests/test_operations.py` on the Python side. Two
+//! tests deliberately assert the opposite of what Python claims; noted at
+//! the relevant spots.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -14,9 +15,9 @@ use seven_days_to_backup::core::ops::{
     self, DEFAULT_COMPRESSION_LEVEL, NoopSink, PathKind, ProgressSink,
 };
 
-// ------------------------------------------------------------------ yardımcılar
+// ------------------------------------------------------------------ helpers
 
-/// Save biçiminde küçük bir dizin ağacı oluşturur.
+/// Builds a small directory tree in save format.
 fn build_save(root: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
     let save_dir = root.join(name);
     for (relative, content) in files {
@@ -38,7 +39,7 @@ fn default_save(root: &Path, name: &str) -> PathBuf {
     )
 }
 
-/// Bir ağacı (göreli yol -> içerik) eşlemesine indirger; karşılaştırma için.
+/// Reduces a tree to a (relative path -> content) map; for comparison.
 fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut entries = BTreeMap::new();
     for entry in walkdir::WalkDir::new(root).sort_by_file_name() {
@@ -69,7 +70,7 @@ fn make_zip(path: &Path, names: &[&str]) -> PathBuf {
     path.to_path_buf()
 }
 
-/// `n` çağrıdan sonra iptal bildiren sink.
+/// A sink that reports cancellation after `n` calls.
 struct CancelAfter {
     calls: Cell<u64>,
     limit: u64,
@@ -94,7 +95,7 @@ impl ProgressSink for CancelAfter {
     }
 }
 
-/// İptal dışında bir hatayla patlayan sink — Python'un `explode()` yardımcısı.
+/// A sink that blows up with an error other than cancellation — Python's `explode()` helper.
 struct Explode;
 
 impl ProgressSink for Explode {
@@ -106,7 +107,7 @@ impl ProgressSink for Explode {
     }
 }
 
-/// Gördüğü bütün (done, total) çiftlerini kaydeder.
+/// Records every (done, total) pair it sees.
 #[derive(Default)]
 struct Recorder {
     seen: std::cell::RefCell<Vec<(u64, u64)>>,
@@ -123,25 +124,26 @@ fn temp() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
 
-/// Merkezi dizindeki "uncompressed size" alanını `value` yapar.
+/// Sets the "uncompressed size" field in the central directory to `value`.
 ///
-/// Bu alanı arşivi **üreten** yazar; okuyucunun ona güvenmek için bir nedeni yok.
-/// Testin amacı tam olarak bu: küçük boyut bildirip büyük açılan bir arşiv
-/// sınırı atlatamamalı.
+/// This field is written by whoever **produces** the archive; the reader has
+/// no reason to trust it. That's exactly the point of the test: an archive
+/// that declares a small size but expands to a large one must not be able to
+/// bypass the limit.
 fn forge_declared_size(path: &Path, value: u32) {
     let mut bytes = fs::read(path).unwrap();
-    // Merkezi dizin girdisi imzası (PK\x01\x02); yerel başlık PK\x03\x04 olduğu
-    // için bu arama yalnızca merkezi dizini bulur.
+    // Central directory entry signature (PK\x01\x02); since the local header
+    // is PK\x03\x04, this search finds only the central directory.
     let start = bytes
         .windows(4)
         .position(|window| window == [0x50, 0x4b, 0x01, 0x02])
         .expect("merkezi dizin girdisi bulunmalı");
-    // APPNOTE 4.3.12: girdi başlangıcından 24. bayt, uncompressed size (u32, LE).
+    // APPNOTE 4.3.12: byte 24 from the start of the entry, uncompressed size (u32, LE).
     bytes[start + 24..start + 28].copy_from_slice(&value.to_le_bytes());
     fs::write(path, bytes).unwrap();
 }
 
-// ------------------------------------------------------------- kopyala / yedekle
+// ------------------------------------------------------------- copy / backup
 
 #[test]
 fn copy_save_reproduces_the_tree() {
@@ -176,7 +178,7 @@ fn copy_save_preserves_empty_directories() {
 
 #[test]
 fn copy_save_carries_the_modification_time() {
-    // `shutil.copy2` paritesi: `fs::copy` tek başına mtime taşımaz.
+    // `shutil.copy2` parity: `fs::copy` alone doesn't carry the mtime.
     let dir = temp();
     let source = default_save(dir.path(), "SaveA");
     let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
@@ -194,7 +196,7 @@ fn copy_save_carries_the_modification_time() {
 
 #[test]
 fn cancelled_copy_leaves_no_partial_directory() {
-    // Yarım bir yedek hayatta kalmamalı: gerçek bir save gibi listelenir.
+    // A partial backup must not survive: it would get listed as a real save.
     let dir = temp();
     let files: Vec<(String, Vec<u8>)> = (0..10)
         .map(|index| (format!("f{index}.bin"), vec![b'x'; 100]))
@@ -222,7 +224,7 @@ fn failed_copy_leaves_no_partial_directory() {
     assert!(!destination.exists());
 }
 
-// ------------------------------------------------------------------ adlandırma
+// ------------------------------------------------------------------ naming
 
 #[test]
 fn unique_path_disambiguates_directories() {
@@ -231,7 +233,7 @@ fn unique_path_disambiguates_directories() {
     fs::create_dir(&taken).unwrap();
 
     assert_eq!(
-        ops::unique_path(&taken, PathKind::Dir),
+        ops::unique_path(&taken, PathKind::Dir).unwrap(),
         dir.path().join("SaveA_backup_2")
     );
 }
@@ -243,7 +245,7 @@ fn unique_path_keeps_the_extension_for_files() {
     fs::write(&taken, b"").unwrap();
 
     assert_eq!(
-        ops::unique_path(&taken, PathKind::File),
+        ops::unique_path(&taken, PathKind::File).unwrap(),
         dir.path().join("SaveA_2.zip")
     );
 }
@@ -252,19 +254,19 @@ fn unique_path_keeps_the_extension_for_files() {
 fn unique_path_passes_through_when_free() {
     let dir = temp();
     let free = dir.path().join("nothing-here");
-    assert_eq!(ops::unique_path(&free, PathKind::Dir), free);
+    assert_eq!(ops::unique_path(&free, PathKind::Dir).unwrap(), free);
 }
 
 #[test]
 fn unique_path_does_not_split_a_dotted_directory_name() {
-    // Python'dan bilinçli sapma. `os.path.splitext` son noktadan böldüğü için
-    // orada bu ad `SaveA_backup_2026.08.16-14.30_2.00` oluyordu.
+    // A deliberate deviation from Python. Since `os.path.splitext` splits at
+    // the last dot, this name would become `SaveA_backup_2026.08.16-14.30_2.00` there.
     let dir = temp();
     let taken = dir.path().join("SaveA_backup_2026.08.16-14.30.00");
     fs::create_dir(&taken).unwrap();
 
     assert_eq!(
-        ops::unique_path(&taken, PathKind::Dir),
+        ops::unique_path(&taken, PathKind::Dir).unwrap(),
         dir.path().join("SaveA_backup_2026.08.16-14.30.00_2")
     );
 }
@@ -276,7 +278,7 @@ fn unique_path_treats_a_leading_dot_as_part_of_the_name() {
     fs::write(&taken, b"").unwrap();
 
     assert_eq!(
-        ops::unique_path(&taken, PathKind::File),
+        ops::unique_path(&taken, PathKind::File).unwrap(),
         dir.path().join(".bashrc_2")
     );
 }
@@ -290,7 +292,7 @@ fn unique_path_keeps_counting_past_the_second_collision() {
     fs::create_dir(dir.path().join("SaveA_3")).unwrap();
 
     assert_eq!(
-        ops::unique_path(&taken, PathKind::Dir),
+        ops::unique_path(&taken, PathKind::Dir).unwrap(),
         dir.path().join("SaveA_4")
     );
 }
@@ -307,7 +309,8 @@ fn two_backups_in_the_same_second_do_not_collide() {
             ops::timestamp_suffix()
         ),
         PathKind::Dir,
-    );
+    )
+    .unwrap();
     ops::copy_save(&source, &first, &NoopSink).unwrap();
 
     let second = ops::unique_path(
@@ -317,7 +320,8 @@ fn two_backups_in_the_same_second_do_not_collide() {
             ops::timestamp_suffix()
         ),
         PathKind::Dir,
-    );
+    )
+    .unwrap();
     ops::copy_save(&source, &second, &NoopSink).unwrap();
 
     assert_ne!(first, second);
@@ -333,7 +337,7 @@ fn timestamp_suffix_has_the_documented_shape() {
     assert_eq!(stamp.matches('-').count(), 1, "{stamp}");
 }
 
-// ------------------------------------------------------------ dışa / içe aktar
+// ------------------------------------------------------------ export / import
 
 #[test]
 fn export_import_round_trip() {
@@ -351,17 +355,17 @@ fn export_import_round_trip() {
 
 #[test]
 fn every_operation_survives_a_path_longer_than_windows_max_path() {
-    // Python deposunun `memory-bank/progress.md` dosyası "çok uzun yol isimleri
-    // Windows'ta sorun çıkarabilir" diye bir bilinen sorun taşıyor. Rust'ın
-    // `std`'si bu konuda Python'un `os` modülünden farklı davranıyor olabilir;
-    // iddia etmek yerine ölçüyoruz. CI zaten Windows'ta koşuyor, sonuç kanıttır.
+    // The Python repo's `memory-bank/progress.md` carries a known issue that
+    // "very long path names can cause trouble on Windows." Rust's `std` may
+    // behave differently from Python's `os` module here; rather than assert
+    // it, we measure it. CI already runs on Windows, so the result is proof.
     //
-    // Bir save'in gerçekten böyle derinleşmesi olası değil, ama uzun map ve save
-    // adları + derin bölge klasörleri toplamda 260'ı aşabilir.
+    // It's unlikely for a save to actually nest this deep, but long map and
+    // save names plus deep region folders can add up past 260.
     let dir = temp();
 
-    // Her biri 60 karakter; dördü 240 eder, geçici dizin öneki üstüne binince
-    // Windows'un MAX_PATH sınırı (260) rahatça aşılır.
+    // 60 characters each; four of them make 240, and on top of the temp
+    // directory prefix, Windows' MAX_PATH limit (260) is comfortably exceeded.
     let deep = vec!["d".repeat(60); 4].join("/");
     let deep_file = format!("{deep}/r.0.7rg");
     let source = build_save(
@@ -381,11 +385,11 @@ fn every_operation_survives_a_path_longer_than_windows_max_path() {
     ops::copy_save(&source, &backup, &NoopSink).unwrap();
     assert_eq!(snapshot(&source), snapshot(&backup));
 
-    // 2) Dışa aktarma
+    // 2) Export
     let zip_path = dir.path().join("deep.zip");
     ops::export_save(&source, &zip_path, DEFAULT_COMPRESSION_LEVEL, &NoopSink).unwrap();
 
-    // 3) İçe aktarma
+    // 3) Import
     let target = dir.path().join("target");
     fs::create_dir(&target).unwrap();
     ops::import_save(&zip_path, &target, ops::MAX_EXTRACT_BYTES, &NoopSink).unwrap();
@@ -414,8 +418,8 @@ fn round_trip_is_identical_at_every_compression_level() {
 
 #[test]
 fn exported_entries_use_forward_slashes() {
-    // Windows'ta ters bölü ile yazılan bir arşiv, Linux/macOS'ta tek bir uzun
-    // dosya adı gibi açılır.
+    // An archive written with backslashes on Windows unpacks as a single long
+    // file name on Linux/macOS.
     let dir = temp();
     let source = default_save(dir.path(), "SaveA");
     let zip_path = dir.path().join("out.zip");
@@ -437,9 +441,9 @@ fn export_does_not_clobber_a_previous_archive() {
     let dir = temp();
     let source = default_save(dir.path(), "SaveA");
 
-    let first = ops::unique_path(dir.path().join("SaveA.zip"), PathKind::File);
+    let first = ops::unique_path(dir.path().join("SaveA.zip"), PathKind::File).unwrap();
     ops::export_save(&source, &first, DEFAULT_COMPRESSION_LEVEL, &NoopSink).unwrap();
-    let second = ops::unique_path(dir.path().join("SaveA.zip"), PathKind::File);
+    let second = ops::unique_path(dir.path().join("SaveA.zip"), PathKind::File).unwrap();
     ops::export_save(&source, &second, DEFAULT_COMPRESSION_LEVEL, &NoopSink).unwrap();
 
     assert_ne!(first, second);
@@ -476,15 +480,16 @@ fn cancelled_export_removes_the_partial_archive() {
 
 #[test]
 fn a_declared_size_within_the_limit_is_accepted() {
-    // Boyut ön kontrolü artık merkezi dizinden okunuyor (`decompressed_size`),
-    // girdi girdi yerel başlık okuyarak değil. Sınır tam toplama eşitken de
-    // geçmeli: eskiden bunu doğrulayan `archive_uncompressed_size` vardı.
+    // The size pre-check now reads from the central directory
+    // (`decompressed_size`), not by reading the local header entry by entry.
+    // It must also pass when the limit exactly equals the total: there used
+    // to be an `archive_uncompressed_size` that verified this.
     let dir = temp();
     let zip_path = make_zip(&dir.path().join("a.zip"), &["SaveA/a.txt", "SaveA/b.txt"]);
     let target = dir.path().join("maps");
     fs::create_dir_all(&target).unwrap();
 
-    // Her girdi "data" yazıyor: 2 x 4 bayt.
+    // Each entry writes "data": 2 x 4 bytes.
     ops::import_save(&zip_path, &target, 8, &NoopSink).unwrap();
     assert!(target.join("SaveA").join("a.txt").is_file());
 
@@ -494,7 +499,7 @@ fn a_declared_size_within_the_limit_is_accepted() {
     assert!(matches!(error, OpError::TooLarge { .. }), "{error}");
 }
 
-// ------------------------------------------------------------------ çoklu save
+// ------------------------------------------------------------------ multiple saves
 
 #[test]
 fn copying_several_saves_makes_one_backup_each() {
@@ -519,8 +524,8 @@ fn copying_several_saves_makes_one_backup_each() {
 
 #[test]
 fn multi_save_progress_counts_saves_not_files() {
-    // Dosya sayısı üzerinden bildirmek bütün save'lerin önden gezilmesini
-    // gerektirirdi; save granülerliği hem anlaşılır hem bedava.
+    // Reporting by file count would require walking all the saves up front;
+    // save granularity is both understandable and free.
     let dir = temp();
     let pairs: Vec<(PathBuf, PathBuf)> = ["SaveA", "SaveB"]
         .iter()
@@ -560,8 +565,8 @@ fn deleting_several_saves_removes_all_of_them() {
 
 #[test]
 fn several_saves_export_into_one_multi_root_archive() {
-    // Çok köklü arşiv içe aktarma tarafında ek iş istemiyor: `archive_conflicts`
-    // zaten her üst düzey girdiyi kontrol ediyor.
+    // A multi-root archive requires no extra work on the import side:
+    // `archive_conflicts` already checks every top-level entry.
     let dir = temp();
     let sources: Vec<PathBuf> = ["SaveA", "SaveB"]
         .iter()
@@ -607,7 +612,7 @@ fn a_multi_root_archive_reports_every_conflicting_name() {
 
 // ------------------------------------------------------------------ budama
 
-/// `save` için verilen zaman damgalarıyla yedekler kurar.
+/// Sets up backups for `save` with the given timestamps.
 fn seed_backups(map_dir: &Path, save: &str, stamps: &[&str]) {
     for stamp in stamps {
         build_save(
@@ -672,7 +677,7 @@ fn pruning_does_nothing_when_there_is_room() {
     assert!(dir.path().join("SaveA_backup_2026.08.16-10.00.00").is_dir());
 }
 
-// ------------------------------------------------------------------ yedek adları
+// ------------------------------------------------------------------ backup names
 
 #[test]
 fn a_backup_name_round_trips_through_the_parser() {
@@ -692,8 +697,8 @@ fn a_backup_name_carries_its_collision_counter() {
 
 #[test]
 fn a_save_that_merely_contains_the_marker_is_not_a_backup() {
-    // Yalnızca `_backup_` aramak, gerçekten böyle adlandırılmış bir save'i yedek
-    // sayardı ve kullanıcının save'i listeden kaybolurdu.
+    // Searching for just `_backup_` would count a save actually named that
+    // way as a backup, and the user's save would disappear from the list.
     for name in [
         "Kasim_backup_denemesi",
         "SaveA_backup_",
@@ -710,12 +715,12 @@ fn a_save_that_merely_contains_the_marker_is_not_a_backup() {
 
 #[test]
 fn the_marker_is_matched_from_the_end() {
-    // Save'in kendi adında da işaret varsa, son eşleşme ayırıcıdır.
+    // If the marker also appears in the save's own name, the last match is the separator.
     let parsed = ops::parse_backup_name("A_backup_B_backup_2026.08.16-14.30.00").unwrap();
     assert_eq!(parsed.save, "A_backup_B");
 }
 
-// -------------------------------------------------------------------- geri yükleme
+// -------------------------------------------------------------------- restore
 
 #[test]
 fn restore_replaces_the_save_and_keeps_the_old_one_as_a_backup() {
@@ -726,17 +731,17 @@ fn restore_replaces_the_save_and_keeps_the_old_one_as_a_backup() {
 
     ops::restore_save(&backup, &save, &safety, &NoopSink).unwrap();
 
-    // Save artık yedeğin içeriğini taşıyor.
+    // The save now carries the backup's content.
     assert_eq!(fs::read(save.join("player.ttp")).unwrap(), b"eski");
-    // İşlemden önceki hâl kaybolmadı, yedek olarak duruyor.
+    // The state from before the operation isn't lost, it stands as a backup.
     assert_eq!(fs::read(safety.join("player.ttp")).unwrap(), b"yeni");
-    // Kaynak yedek olduğu gibi kaldı.
+    // The source backup was left as it was.
     assert_eq!(fs::read(backup.join("player.ttp")).unwrap(), b"eski");
 }
 
 #[test]
 fn a_failed_restore_puts_the_original_save_back() {
-    // Kopyalama yarıda kesilirse kullanıcı save'siz kalmamalı.
+    // If the copy is interrupted midway, the user must not end up without a save.
     let dir = temp();
     let save = build_save(dir.path(), "SaveA", &[("player.ttp", b"yeni")]);
     let backup = build_save(
@@ -757,11 +762,11 @@ fn a_failed_restore_puts_the_original_save_back() {
     assert!(!safety.exists(), "güvenlik adı geride kaldı");
 }
 
-// ------------------------------------------------------------- içe aktarma kalkanları
+// ------------------------------------------------------------- import guards
 
 #[test]
 fn conflicts_detects_a_second_root() {
-    // Python'un ilk hali yalnızca members[0]'a bakıyordu, SaveB kaçıyordu.
+    // Python's original version only looked at members[0], so SaveB slipped through.
     let dir = temp();
     let zip_path = make_zip(
         &dir.path().join("multi.zip"),
@@ -794,8 +799,9 @@ fn conflicts_detects_a_folder_when_the_first_entry_is_a_loose_file() {
 
 #[test]
 fn conflicts_ignores_an_entry_that_escapes_the_target() {
-    // `target_dir.join("..")` her zaman var. Elenmezse hedefin dışına çıkmaya
-    // çalışan her arşiv "çakışma" gibi görünür ve asıl hata (UnsafePath) maskelenir.
+    // `target_dir.join("..")` always exists. If not filtered out, every
+    // archive that tries to escape the target looks like a "conflict" and
+    // the real error (UnsafePath) gets masked.
     let dir = temp();
     let zip_path = make_zip(&dir.path().join("evil.zip"), &["../escaped.txt"]);
     let target = dir.path().join("maps");
@@ -836,8 +842,8 @@ fn import_refuses_an_oversized_archive() {
 
 #[test]
 fn import_stops_an_archive_that_writes_more_than_it_declared() {
-    // Bildirilen boyuta bakan ön kontrol yalnızca dürüst bombaları eler. Asıl
-    // sınır gerçekten yazılan bayt üzerinden uygulanmalı.
+    // The pre-check that looks at the declared size filters out only honest
+    // zip bombs. The real limit must be enforced on bytes actually written.
     let dir = temp();
     let zip_path = dir.path().join("liar.zip");
     {
@@ -846,7 +852,7 @@ fn import_stops_an_archive_that_writes_more_than_it_declared() {
         writer
             .start_file("SaveA/big.bin", zip::write::SimpleFileOptions::default())
             .unwrap();
-        // 64 KB sıfır; deflate ile birkaç yüz bayta iniyor.
+        // 64 KB of zeros; deflate shrinks it to a few hundred bytes.
         writer.write_all(&vec![0u8; 64 * 1024]).unwrap();
         writer.finish().unwrap();
     }
@@ -855,7 +861,7 @@ fn import_stops_an_archive_that_writes_more_than_it_declared() {
     let target = dir.path().join("maps");
     fs::create_dir_all(&target).unwrap();
 
-    // Bildirilen 4 bayt, 1 KB'lık sınırın altında: ön kontrol arşivi geçirir.
+    // The declared 4 bytes are under the 1 KB limit: the pre-check lets the archive through.
     let error = ops::import_save(&zip_path, &target, 1024, &NoopSink).unwrap_err();
 
     assert!(
@@ -871,9 +877,9 @@ fn import_stops_an_archive_that_writes_more_than_it_declared() {
 
 #[test]
 fn import_refuses_to_overwrite_an_existing_entry_on_its_own() {
-    // `RollbackGuard`'ın güvenliği, çağıranın `archive_conflicts`'i çağırmış
-    // olmasına dayanamaz: kontrolü atlayan bir çağıran, bir hata anında
-    // kullanıcının var olan save'lerinin silinmesine yol açardı.
+    // `RollbackGuard`'s safety can't rely on the caller having already called
+    // `archive_conflicts`: a caller that skips the check would, on error, end
+    // up deleting the user's existing saves.
     let dir = temp();
     let zip_path = make_zip(&dir.path().join("clash.zip"), &["SaveA/file.txt"]);
     let target = dir.path().join("maps");
@@ -905,9 +911,9 @@ fn import_refuses_an_empty_archive() {
 
 #[test]
 fn import_rejects_an_archive_that_escapes_the_target() {
-    // **Python'un tersini iddia eder, bilinçli.** CPython'un zipfile'ı '..'
-    // bileşenlerini sessizce kırpıyor ve dosyayı hedefin içine düşürüyordu;
-    // Python testi de bunu doğruluyor. Burada arşiv reddediliyor.
+    // **Deliberately asserts the opposite of Python.** CPython's zipfile
+    // silently strips '..' components and drops the file inside the target;
+    // the Python test confirms exactly that. Here, the archive is rejected instead.
     let dir = temp();
     let zip_path = make_zip(&dir.path().join("evil.zip"), &["../../escaped.txt"]);
     let target = dir.path().join("maps");
@@ -922,8 +928,8 @@ fn import_rejects_an_archive_that_escapes_the_target() {
 
 #[test]
 fn cancelled_import_rolls_back_what_it_created() {
-    // Python yarım açılmış dosyaları bırakıyordu. Geri alma güvenli, çünkü içe
-    // aktarma yalnızca archive_conflicts temiz döndükten sonra başlar.
+    // Python used to leave half-extracted files behind. The rollback is
+    // safe because import only starts after archive_conflicts returns clean.
     let dir = temp();
     let names: Vec<String> = (0..10).map(|index| format!("SaveA/f{index}.txt")).collect();
     let borrowed: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -946,7 +952,7 @@ fn cancelled_import_rolls_back_what_it_created() {
 
 #[test]
 fn successful_import_keeps_its_output() {
-    // Geri alma nöbetçisinin başarı yolunda tetiklenmediğini doğrular.
+    // Confirms the rollback guard isn't triggered on the success path.
     let dir = temp();
     let zip_path = make_zip(&dir.path().join("ok.zip"), &["SaveA/file.txt"]);
     let target = dir.path().join("maps");
@@ -968,8 +974,8 @@ fn delete_save_removes_the_tree() {
 
 #[test]
 fn delete_save_ignores_cancellation() {
-    // İptal edilebilir değil: yarıda kesilmiş bir silme, tamamlanmamış silmeden
-    // daha kötüdür.
+    // Not cancellable: a delete interrupted midway is worse than an
+    // incomplete delete.
     let dir = temp();
     let source = default_save(dir.path(), "SaveA");
     ops::delete_save(&source, &CancelAfter::new(0)).unwrap();

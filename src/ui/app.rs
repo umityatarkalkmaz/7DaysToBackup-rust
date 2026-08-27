@@ -1,12 +1,13 @@
-//! Ana pencere.
+//! Main window.
 //!
-//! `window.py`'nin karşılığı, ama immediate-mode. Widget'lar kalıcı nesne
-//! olmadığı için Python'daki `_retranslate_ui()` adımı yok; buna karşılık
-//! "her karede diski tarama" sorumluluğu bize geçiyor (bkz. [`BackupApp::rescan_maps`]).
+//! The counterpart of `window.py`, but immediate-mode. Since widgets aren't
+//! persistent objects, there's no equivalent of Python's `_retranslate_ui()`
+//! step; in exchange, the responsibility of "rescanning the disk every frame"
+//! falls to us (see [`BackupApp::rescan_maps`]).
 
 use egui::{Context, Id, RichText, Ui};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::core::config::Config;
 use crate::core::ops::{self, PathKind};
@@ -16,27 +17,28 @@ use crate::task::{self, Outcome, TaskHandle, TaskKind};
 use crate::ui::settings::{SettingsOutcome, SettingsState};
 use crate::ui::theme;
 
-/// Pencerelerin sabit genişliği.
+/// Fixed width of the dialog windows.
 ///
-/// `set_min_width` yetmiyor: metin daha genişse modal büyümüyor, taşan kısım
-/// kırpılıyordu. `set_width` hem asgariyi hem azamiyi belirlediği için metin
-/// sarmalanıyor. Uygulama başlığı gibi uzun metinler pencerelerden atıldı;
-/// egui modallarında başlık çubuğu yok ve Python'daki `QMessageBox` başlığı da
-/// pencerenin gövdesinde değil, çerçevesinde duruyordu.
+/// `set_min_width` isn't enough: if the text is wider, the modal doesn't grow
+/// and the overflow gets clipped. `set_width` sets both the minimum and the
+/// maximum, so the text wraps instead. Long texts like the app title were
+/// dropped from the windows; egui modals have no title bar, and Python's
+/// `QMessageBox` title didn't live in the window body either, but in its frame.
 const DIALOG_WIDTH: f32 = 420.0;
 
-/// Onaylandığında çalıştırılacak iş.
+/// The action to run once confirmed.
 enum PendingAction {
     Delete(Vec<PathBuf>),
     DeleteBackup(PathBuf),
-    /// Geri yükleme: (yedek, save, güvenlik adı).
+    /// Restore: (backup, save, timestamp).
     ///
-    /// Güvenlik adı burada hesaplanıyor çünkü onay anındaki zamanı taşıyor;
-    /// kullanıcı pencereyi açık bırakırsa ad kaymasın.
-    Restore(PathBuf, PathBuf, PathBuf),
+    /// The timestamp is captured at the moment of confirmation so the safety
+    /// name doesn't drift if the user leaves the window open. The actual safety
+    /// name is computed in the worker thread inside `catch_unwind`'s scope.
+    Restore(PathBuf, PathBuf, String),
 }
 
-/// Aynı anda en fazla biri açık olabilen pencereler.
+/// Windows of which at most one can be open at a time.
 enum Dialog {
     Info(String),
     Error(String),
@@ -49,69 +51,73 @@ pub struct BackupApp {
     config: Config,
     lang: Lang,
 
-    /// Çözülmüş save kökü.
+    /// The resolved save root.
     ///
-    /// `platform::saves_path` bir `stat` çağrısı yapıyor (özel yol geçerli mi
-    /// diye) ve boş özel yolda ev dizinini çözüyor; ikisi de çizim yolunda işi
-    /// yok. Değer burada tutulur ve yalnızca tarama anlarında tazelenir —
-    /// listelerin tazelenme kuralının aynısı, bkz. [`BackupApp::rescan_maps`].
+    /// `platform::saves_path` makes a `stat` call (to check whether the
+    /// custom path is valid) and resolves the home directory when the custom
+    /// path is empty; neither belongs on the paint path. The value is kept
+    /// here and refreshed only at scan time — the same refresh rule as the
+    /// lists, see [`BackupApp::rescan_maps`].
     saves_root: PathBuf,
 
     maps: Vec<String>,
     selected_map: Option<usize>,
-    /// Gerçek save'ler — yedekler süzülmüş hâli.
+    /// The real saves — with backups filtered out.
     saves: Vec<String>,
-    /// Seçili save'lerin indisleri.
+    /// Indices of the selected saves.
     ///
-    /// Çoklu seçim: yedekle, sil ve dışa aktar birden çok save üzerinde
-    /// çalışabiliyor. `BTreeSet` sıralı tutuyor, böylece işlemler listedeki
-    /// sırayla yürüyor ve ilerleme okunabilir kalıyor.
+    /// Multi-selection: backup, delete and export can operate on several
+    /// saves at once. `BTreeSet` keeps them sorted, so operations proceed in
+    /// list order and progress stays readable.
     selected_saves: std::collections::BTreeSet<usize>,
-    /// `Shift` ile aralık seçiminin başladığı yer.
+    /// Where the range selection with `Shift` started.
     save_anchor: Option<usize>,
 
-    /// Seçili map'in bütün yedekleri; hangi save'e ait olduğu adında.
+    /// All backups of the selected map; which save each belongs to is in its name.
     ///
-    /// Yedekler save'lerle aynı klasörde duruyor (oyun onları save olarak
-    /// görebilsin diye), o yüzden tek bir tarama ikisini birden üretiyor.
+    /// Backups live in the same folder as the saves (so the game can see them
+    /// as saves), so a single scan produces both lists at once.
     all_backups: Vec<(String, ops::BackupName)>,
-    /// Seçili save'in yedekleri, yeniden eskiye. `all_backups`'ın süzülmüş hâli.
+    /// Backups of the selected save, newest first. The filtered form of `all_backups`.
     backups: Vec<(String, ops::BackupName)>,
     selected_backup: Option<usize>,
 
-    /// Save klasörü bulunamadığında gösterilen açıklama.
+    /// The explanation shown when the save folder can't be found.
     ///
-    /// Python bunu bilinçli olarak modal yerine satır içi bir etikette
-    /// gösteriyor: açılış, kullanıcının henüz üzerinde işlem yapamayacağı bir
-    /// pencereyle bloke edilmemeli.
+    /// Python deliberately shows this in an inline label instead of a modal:
+    /// startup shouldn't be blocked by a window the user can't yet act on.
     status: Option<String>,
 
     task: Option<TaskHandle>,
     dialog: Option<Dialog>,
 
-    /// Bir sonraki otomatik yedeğin vakti. Kapalıysa `None`.
+    /// The time of the next automatic backup. `None` if it's disabled.
     next_auto_backup: Option<std::time::Instant>,
-    /// Şu an çalışan işlem otomatik mi.
+    /// Whether the currently running task is automatic.
     ///
-    /// Otomatik yedek modal açmıyor: kullanıcı oyun oynarken önüne pencere
-    /// çıkmamalı. Sonuç durum satırına yazılıyor.
+    /// An automatic backup doesn't open a modal: no window should pop up in
+    /// front of the user while they're playing. The result is written to the
+    /// status line instead.
     task_is_automatic: bool,
 
-    /// En son dışa aktarmanın hedefi.
+    /// The destination of the most recent export.
     ///
-    /// Başarı mesajı dosyanın nereye yazıldığını söylemeli, ama yol işlemin
-    /// başlangıcında hesaplanıyor ve iş parçacığına taşınıyor; sonucu bildirirken
-    /// geri okunabilmesi için burada tutuluyor.
-    last_export: Option<PathBuf>,
+    /// The success message should say where the file was written. The actual
+    /// path is computed in the worker thread after `unique_path` resolves
+    /// conflicts, so it's stored in this shared slot and read back when
+    /// reporting the result.
+    last_export: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl BackupApp {
-    /// Yapılandırmayı dışarıdan alan tek kurucu.
+    /// The single constructor that takes the configuration from outside.
     ///
-    /// Yapılandırmayı kendisi okuyan bir `new(cc)` de vardı; `main` artık dosyayı
-    /// pencere boyutunu belirlemek için zaten okumak zorunda olduğundan ikinci bir
-    /// okuma anlamsızdı. Arayüz testleri de aynı kapıdan giriyor: gerçek kullanıcı
-    /// dizinine hiç dokunulmadan bir örnek kurulabiliyor.
+    /// There used to also be a `new(cc)` that read the configuration itself;
+    /// now that `main` already has to read the file to determine the window
+    /// size, a second read would be pointless. The UI tests go through the
+    /// same door too: an instance can be set up without ever touching the
+    /// real user directory.
+    #[must_use]
     pub fn with_config(ctx: &Context, config: Config, config_path: PathBuf) -> Self {
         ctx.set_fonts(theme::fonts());
         ctx.set_visuals(theme::dark_visuals());
@@ -136,7 +142,7 @@ impl BackupApp {
             dialog: None,
             next_auto_backup: None,
             task_is_automatic: false,
-            last_export: None,
+            last_export: Arc::new(Mutex::new(None)),
         };
         app.rescan_maps();
         app
@@ -146,19 +152,19 @@ impl BackupApp {
         self.lang.strings()
     }
 
-    // --------------------------------------------------------------- listeler
+    // --------------------------------------------------------------- lists
 
-    /// Map listesini yeniden tarar.
+    /// Rescans the map list.
     ///
-    /// **Bu çizim fonksiyonundan çağrılmaz.** egui her kareyi yeniden çizdiği
-    /// için oradan çağırmak saniyede 60 kez `read_dir` demek olurdu; ağ
-    /// sürücüsündeki bir save klasöründe uygulama kilitlenirdi. Listeler durumda
-    /// tutulur ve yalnızca şu anlarda tazelenir: açılış, ayar değişikliği, map
-    /// seçimi ve biten bir işlem.
+    /// **This is not called from the paint function.** Since egui repaints
+    /// every frame, calling it there would mean 60 `read_dir` calls per
+    /// second; the app would lock up on a save folder on a network drive.
+    /// The lists are kept in state and refreshed only at these moments:
+    /// startup, a settings change, a map selection, and a finished task.
     pub fn rescan_maps(&mut self) {
         let previous = self.selected_map_name().map(str::to_string);
-        // Kökü tazeleyen tek yer burası: özel yol değişmiş ya da geçersizleşmiş
-        // olabilir.
+        // The only place that refreshes the root: the custom path may have
+        // changed or become invalid.
         self.saves_root = platform::saves_path(&self.config);
 
         if !self.saves_root.is_dir() {
@@ -183,12 +189,12 @@ impl BackupApp {
         self.rescan_saves();
     }
 
-    /// Seçili map'in save listesini tazeler.
+    /// Refreshes the save list of the selected map.
     ///
-    /// Seçim adıyla korunur. Python `finish()` içinde `load_saves()` çağırıp
-    /// seçimi düşürüyordu; yedekten sonra kullanıcının aynı save'i yeniden
-    /// seçmesi gerekiyordu. Silmeden sonra ad zaten kaybolduğu için seçim
-    /// kendiliğinden temizlenir.
+    /// Preserved by selection name. Python called `load_saves()` inside
+    /// `finish()` and dropped the selection; after a backup, the user had to
+    /// reselect the same save. After a delete, the name is already gone, so
+    /// the selection clears itself.
     pub fn rescan_saves(&mut self) {
         let previous: Vec<String> = self.selected_save_names().map(str::to_string).collect();
         self.saves.clear();
@@ -199,7 +205,7 @@ impl BackupApp {
         if let Some(map) = self.selected_map_name() {
             let path = self.saves_root.join(map);
             if path.is_dir() {
-                // Tek tarama, iki liste: yedekler save'lerle aynı klasörde.
+                // One scan, two lists: backups live in the same folder as the saves.
                 for name in read_dir_names(&path) {
                     match ops::parse_backup_name(&name) {
                         Some(parsed) => self.all_backups.push((name, parsed)),
@@ -209,8 +215,8 @@ impl BackupApp {
             }
         }
 
-        // Seçim adlarıyla korunuyor: silinen bir save kendiliğinden düşer,
-        // kalanlar seçili kalır.
+        // Preserved by selection names: a deleted save drops out on its own,
+        // the rest stay selected.
         self.selected_saves = previous
             .iter()
             .filter_map(|name| index_of(&self.saves, name))
@@ -218,10 +224,11 @@ impl BackupApp {
         self.refresh_backups();
     }
 
-    /// Seçili save'in yedeklerini süzer ve yeniden eskiye sıralar.
+    /// Filters the selected save's backups and sorts them newest first.
     ///
-    /// Seçim adıyla korunuyor, save listesindeki kuralın aynısı: bir yedek alınıp
-    /// liste tazelendiğinde kullanıcının seçtiği kayıt altından kaymasın.
+    /// Preserved by selection name, the same rule as the save list: when a
+    /// backup is taken and the list refreshes, the entry the user selected
+    /// shouldn't shift out from under them.
     fn refresh_backups(&mut self) {
         let previous = self.selected_backup_name().map(str::to_string);
         self.backups.clear();
@@ -236,7 +243,7 @@ impl BackupApp {
             .filter(|(_, parsed)| parsed.save == save)
             .cloned()
             .collect();
-        // Yeniden eskiye: en son alınan yedek en üstte.
+        // Newest first: the most recently taken backup at the top.
         self.backups
             .sort_by_key(|(_, parsed)| std::cmp::Reverse(parsed.taken_at));
 
@@ -253,7 +260,7 @@ impl BackupApp {
             .map(|(dir_name, _)| dir_name.as_str())
     }
 
-    /// Seçili yedeğin tam yolu.
+    /// The full path of the selected backup.
     fn selected_backup_path(&self) -> Option<PathBuf> {
         let map = self.selected_map_name()?;
         Some(self.saves_root.join(map).join(self.selected_backup_name()?))
@@ -265,7 +272,7 @@ impl BackupApp {
             .map(String::as_str)
     }
 
-    /// Seçili save adları, listedeki sırayla.
+    /// Names of the selected saves, in list order.
     fn selected_save_names(&self) -> impl Iterator<Item = &str> {
         self.selected_saves
             .iter()
@@ -273,17 +280,18 @@ impl BackupApp {
             .map(String::as_str)
     }
 
-    /// **Tam olarak bir** save seçiliyse adı.
+    /// Its name, if **exactly one** save is selected.
     ///
-    /// Yedek geçmişi tek bir save'e ait; birden çok save seçiliyken hangisinin
-    /// geçmişinin gösterileceği belirsiz olurdu, o yüzden geçmiş boşalıyor.
+    /// The backup history belongs to a single save; with several saves
+    /// selected, whose history to show would be ambiguous, so the history
+    /// stays empty.
     fn selected_save_name(&self) -> Option<&str> {
         let mut names = self.selected_save_names();
         let only = names.next()?;
         names.next().is_none().then_some(only)
     }
 
-    /// Seçili save'lerin tam yolları.
+    /// Full paths of the selected saves.
     fn selected_save_paths(&self) -> Vec<PathBuf> {
         let Some(map) = self.selected_map_name() else {
             return Vec::new();
@@ -294,14 +302,14 @@ impl BackupApp {
             .collect()
     }
 
-    /// Tek seçili save'in tam yolu. Geri yükleme hedefi için.
+    /// Full path of the single selected save. For the restore destination.
     fn selected_save_path(&self) -> Option<PathBuf> {
         let map = self.selected_map_name()?;
         let save = self.selected_save_name()?;
         Some(self.saves_root.join(map).join(save))
     }
 
-    // ------------------------------------------------------------- işlem metni
+    // ------------------------------------------------------------- task text
 
     fn progress_text(&self, kind: TaskKind) -> &'static str {
         let strings = self.strings();
@@ -325,7 +333,7 @@ impl BackupApp {
         }
     }
 
-    // ---------------------------------------------------------------- işlemler
+    // ---------------------------------------------------------------- operations
 
     fn poll_task(&mut self) {
         let Some(handle) = self.task.as_mut() else {
@@ -337,15 +345,17 @@ impl BackupApp {
         let kind = handle.kind();
 
         self.task = None;
-        // Yedekler save listesiyle aynı klasörden geliyor; tek tarama ikisini de
-        // tazeliyor. Geri yükleme ve yedek silme sonrası geçmiş güncel olmalı.
+        // Backups come from the same folder as the save list; one scan
+        // refreshes both. The history must be up to date after a restore or
+        // a backup deletion.
         self.rescan_saves();
 
         let strings = self.strings();
 
         if std::mem::take(&mut self.task_is_automatic) {
-            // Otomatik yedeğin sonucu modal açmaz; hata da açmaz, çünkü oyun
-            // sırasında odak çalmak, kaçırılan bir yedekten daha rahatsız edici.
+            // The result of an automatic backup doesn't open a modal; not
+            // even on error, because stealing focus during gameplay is more
+            // disruptive than a missed backup.
             self.status = Some(match outcome {
                 Outcome::Success(_) => fill1(strings.auto_backup_done, now_label()),
                 Outcome::Cancelled => strings.cancelled.to_string(),
@@ -360,9 +370,14 @@ impl BackupApp {
         self.dialog = Some(match outcome {
             Outcome::Success(TaskKind::Backup) => Dialog::Info(strings.backup_success.to_string()),
             Outcome::Success(TaskKind::Delete) => Dialog::Info(strings.delete_success.to_string()),
-            Outcome::Success(TaskKind::Export) => Dialog::Info(match &self.last_export {
-                Some(path) => fill1(strings.export_success, path.display()),
-                None => fill1(strings.export_success, ""),
+            Outcome::Success(TaskKind::Export) => Dialog::Info({
+                let path_str = self
+                    .last_export
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().map(|p| p.display().to_string()))
+                    .unwrap_or_default();
+                fill1(strings.export_success, path_str)
             }),
             Outcome::Success(TaskKind::Import) => Dialog::Info(strings.import_success.to_string()),
             Outcome::Success(TaskKind::Restore) => {
@@ -383,10 +398,10 @@ impl BackupApp {
         cancellable: bool,
         work: impl FnOnce(&dyn ops::ProgressSink) -> Result<(), crate::core::OpError> + Send + 'static,
     ) {
-        self.task = Some(task::spawn(kind, cancellable, wake(ctx), work));
+        self.task = Some(task::spawn(kind, cancellable, &wake(ctx), work));
     }
 
-    /// Seçili save'lerin yolları; hiçbiri seçili değilse hata penceresi açar.
+    /// Paths of the selected saves; opens an error window if none are selected.
     fn require_selection(&mut self) -> Vec<PathBuf> {
         let paths = self.selected_save_paths();
         if paths.is_empty() {
@@ -401,23 +416,27 @@ impl BackupApp {
             return;
         }
 
-        // Zaman damgası bir kez alınıyor: aynı işlemde alınan yedekler aynı anı
-        // taşımalı, aksi halde geçmişte saniye farkıyla dağılırlardı.
+        // The timestamp is taken once: backups taken in the same operation
+        // should carry the same moment, otherwise they'd scatter across the
+        // history by a second's difference. Captured by value into the closure.
         let stamp = ops::timestamp_suffix();
-        let pairs: Vec<(PathBuf, PathBuf)> = sources
-            .into_iter()
-            .map(|source| {
-                // `OsString` üzerinden ekleniyor: `display()` üzerinden geçmek
-                // UTF-8 olmayan bir dosya adını sessizce bozardı.
-                let mut name = source.clone().into_os_string();
-                name.push(format!("{}{stamp}", ops::BACKUP_MARKER));
-                let destination = ops::unique_path(PathBuf::from(name), PathKind::Dir);
-                (source, destination)
-            })
-            .collect();
+        let sources: Vec<PathBuf> = sources;
 
-        log::info!("Yedek {pairs:?}");
         self.start(ctx, TaskKind::Backup, true, move |sink| {
+            // unique_path is called in the worker thread, inside catch_unwind's scope.
+            let pairs: Vec<(PathBuf, PathBuf)> = sources
+                .into_iter()
+                .map(|source| {
+                    // Appended via `OsString`: going through `display()` would
+                    // silently corrupt a non-UTF-8 file name.
+                    let mut name = source.clone().into_os_string();
+                    name.push(format!("{}{stamp}", ops::BACKUP_MARKER));
+                    let destination = ops::unique_path(PathBuf::from(name), PathKind::Dir)?;
+                    Ok((source, destination))
+                })
+                .collect::<Result<Vec<_>, crate::core::OpError>>()?;
+
+            log::info!("Yedek {pairs:?}");
             ops::copy_saves(&pairs, sink)
         });
     }
@@ -427,8 +446,8 @@ impl BackupApp {
         if sources.is_empty() {
             return;
         }
-        // Tek onay, hepsi listelenerek: art arda onay istemek kullanıcıyı
-        // okumadan tıklamaya alıştırır.
+        // A single confirmation, listing everything: asking for confirmation
+        // one after another trains the user to click without reading.
         let names: Vec<&str> = self.selected_save_names().collect();
         self.dialog = Some(Dialog::Confirm {
             text: fill1(self.strings().delete_confirm, names.join(", ")),
@@ -442,20 +461,38 @@ impl BackupApp {
             return;
         }
 
-        // Birden çok save tek arşive giriyor; ad, seçim tek olduğunda save'in
-        // kendisi, çoklu olduğunda map'in adı oluyor.
+        // Several saves go into a single archive; the name is the save
+        // itself when the selection is a single one, and the map's name when
+        // it's multiple.
         let name = match self.selected_save_name() {
             Some(save) => save.to_string(),
             None => self.selected_map_name().unwrap_or("saves").to_string(),
         };
-        let zip_path = ops::unique_path(
-            platform::export_dir().join(format!("{name}_{}.zip", ops::timestamp_suffix())),
-            PathKind::File,
-        );
 
-        log::info!("Dışa aktar {sources:?} -> {zip_path:?}");
-        self.last_export = Some(zip_path.clone());
+        // Timestamp and export dir are captured before the worker starts; unique_path is called in worker.
+        let stamp = ops::timestamp_suffix();
+        let export_dir = platform::export_dir();
+        let initial_path = export_dir.join(format!("{name}_{stamp}.zip"));
+
+        // Clear the slot before starting the task.
+        if let Ok(mut guard) = self.last_export.lock() {
+            *guard = None;
+        }
+
+        // Clone the Arc into the closure so the worker can publish the final path.
+        let last_export = Arc::clone(&self.last_export);
+        let sources: Vec<PathBuf> = sources;
+
         self.start(ctx, TaskKind::Export, true, move |sink| {
+            // unique_path is called in the worker thread, inside catch_unwind's scope.
+            let zip_path = ops::unique_path(initial_path, PathKind::File)?;
+
+            // Store the real destination path in the shared slot.
+            if let Ok(mut guard) = last_export.lock() {
+                *guard = Some(zip_path.clone());
+            }
+
+            log::info!("Dışa aktar {sources:?} -> {}", zip_path.display());
             ops::export_saves(&sources, &zip_path, ops::DEFAULT_COMPRESSION_LEVEL, sink)
         });
     }
@@ -474,11 +511,11 @@ impl BackupApp {
             .set_directory(platform::export_dir())
             .pick_file()
         else {
-            return; // kullanıcı vazgeçti
+            return; // user backed out
         };
 
-        // Önden doğrulanıyor: çakışan ya da aşırı büyük bir arşiv tek bayt
-        // yazılmadan reddedilsin.
+        // Validated up front: a conflicting or oversized archive should be
+        // rejected before a single byte is written.
         match ops::archive_conflicts(&zip_path, &target) {
             Err(error) => {
                 self.dialog = Some(Dialog::Error(format!(
@@ -498,13 +535,13 @@ impl BackupApp {
             Ok(_) => {}
         }
 
-        log::info!("İçe aktar {zip_path:?} -> {target:?}");
+        log::info!("İçe aktar {} -> {}", zip_path.display(), target.display());
         self.start(ctx, TaskKind::Import, true, move |sink| {
             ops::import_save(&zip_path, &target, ops::MAX_EXTRACT_BYTES, sink)
         });
     }
 
-    // ------------------------------------------------------------------ çizim
+    // ------------------------------------------------------------------ paint
 
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
@@ -535,8 +572,8 @@ impl BackupApp {
         if let Err(error) = self.config.save(&self.config_path) {
             log::warn!("Dil ayarı kaydedilemedi: {error}");
         }
-        // Yalnızca hata metni dile bağlı olduğu için tazeleniyor; Python burada
-        // bütün map listesini yeniden okuyor, buna gerek yok.
+        // Refreshed only because the error text depends on the language;
+        // Python rereads the whole map list here, which isn't necessary.
         if self.status.is_some() {
             self.status = Some(fill1(
                 self.strings().saves_missing,
@@ -551,9 +588,9 @@ impl BackupApp {
 
         let mut save_changed = false;
 
-        // Yedek geçmişi kendi sütununda: yedekler save'lerle aynı klasörde
-        // durduğu için eskiden save listesinde karışık görünüyorlardı ve
-        // kullanıcı bir yedeğin yedeğini alabiliyordu.
+        // Backup history gets its own column: since backups live in the same
+        // folder as the saves, they used to show up mixed into the save
+        // list, and the user could take a backup of a backup.
         ui.columns(3, |columns| {
             columns[0].label(strings.map_list);
             let before = self.selected_map;
@@ -592,14 +629,15 @@ impl BackupApp {
             self.save_anchor = None;
             self.rescan_saves();
         } else if save_changed {
-            // Yalnızca süzme değişti; diske gitmeye gerek yok.
+            // Only the filtering changed; no need to hit the disk.
             self.refresh_backups();
         }
     }
 
     fn actions(&mut self, ui: &mut Ui, ctx: &Context) {
         let strings = self.strings();
-        // Seçim varsa yol da vardır; düğme durumu için diske gitmeye gerek yok.
+        // If there's a selection, there's a path too; no need to hit the disk
+        // for button state.
         let has_save = !self.selected_saves.is_empty();
         let has_map = self.selected_map_name().is_some();
 
@@ -620,9 +658,10 @@ impl BackupApp {
         });
 
         ui.add_space(4.0);
-        // Sütunlardaki düğmeler de `vertical_centered_justified` içine alınıyor:
-        // aksi halde tam genişlikte çizilip metinleri sola dayanıyor ve üstteki
-        // iki düğmeyle aynı görünmüyorlar.
+        // The buttons in the columns are also wrapped in
+        // `vertical_centered_justified`: otherwise they'd be painted at full
+        // width with their text pinned to the left, and wouldn't match the
+        // two buttons above.
         ui.columns(2, |columns| {
             let mut export_clicked = false;
             let mut import_clicked = false;
@@ -672,7 +711,7 @@ impl BackupApp {
         });
     }
 
-    /// Seçili yedeği save'in üzerine geri yükler — onaydan sonra.
+    /// Restores the selected backup over the save — after confirmation.
     fn on_restore(&mut self) {
         let (Some(backup), Some(save)) = (self.selected_backup_path(), self.selected_save_path())
         else {
@@ -682,11 +721,10 @@ impl BackupApp {
             return;
         };
 
-        // Save'in şu anki hâlinin taşınacağı ad. Normal yedek adlandırması
-        // kullanılıyor ki geçmişte sıradan bir kayıt olarak görünsün.
-        let mut safety = save.clone().into_os_string();
-        safety.push(format!("{}{}", ops::BACKUP_MARKER, ops::timestamp_suffix()));
-        let safety = ops::unique_path(PathBuf::from(safety), PathKind::Dir);
+        // The timestamp is captured at the moment of confirmation so it doesn't drift
+        // if the user leaves the dialog open. The safety name is computed later in the
+        // worker thread inside catch_unwind's scope.
+        let timestamp = ops::timestamp_suffix();
 
         let label = self
             .selected_backup
@@ -696,11 +734,11 @@ impl BackupApp {
 
         self.dialog = Some(Dialog::Confirm {
             text: fill1(self.strings().restore_confirm, label),
-            action: PendingAction::Restore(backup, save, safety),
+            action: PendingAction::Restore(backup, save, timestamp),
         });
     }
 
-    /// Seçili yedeği siler — onaydan sonra.
+    /// Deletes the selected backup — after confirmation.
     fn on_delete_backup(&mut self) {
         let Some(backup) = self.selected_backup_path() else {
             self.dialog = Some(Dialog::Error(
@@ -720,7 +758,7 @@ impl BackupApp {
         });
     }
 
-    /// İlerleme penceresi — `QProgressDialog` karşılığı.
+    /// Progress window — the counterpart of `QProgressDialog`.
     fn show_progress(&mut self, ctx: &Context) {
         let Some(handle) = self.task.as_ref() else {
             return;
@@ -743,16 +781,18 @@ impl BackupApp {
                         ui.label(RichText::new(format!("{done} / {total}")).weak());
                     }
                 }
-                // Henüz tek bir ilerleme mesajı gelmedi; oran bilinmiyor.
-                // Burada %0 çizmek de %100 çizmek kadar yanlış olurdu.
+                // Not a single progress message has arrived yet; the ratio
+                // is unknown. Painting 0% here would be just as wrong as
+                // painting 100%.
                 None => {
                     ui.add(egui::ProgressBar::new(0.0).animate(true));
                 }
             }
-            // İptal düğmesi yalnızca iptal edilebilir işlemlerde çizilir.
-            // Python bunu `dialog.setCancelButton(None)` ile yapıyor ve ayrıca
-            // biten işi iptal etme yarışına karşı sinyali ayırmak zorundaydı;
-            // burada iptal bayrağı atomik olduğu için o yarış yok.
+            // The cancel button is only painted for cancellable tasks. Python
+            // does this with `dialog.setCancelButton(None)` and also had to
+            // disconnect the signal to guard against a race with cancelling a
+            // task that already finished; here the cancel flag is atomic, so
+            // that race doesn't exist.
             if cancellable {
                 ui.add_space(8.0);
                 if ui.button(cancel_label).clicked() {
@@ -766,11 +806,11 @@ impl BackupApp {
         }
     }
 
-    /// Bilgi / hata / onay / ayarlar pencerelerini çizer.
+    /// Paints the info / error / confirm / settings windows.
     ///
-    /// Pencere durumdan `take` edilip yalnızca açık kalması gerekiyorsa geri
-    /// konuyor; bu, kapanışı unutmayı imkânsız kılar ve ödünç alma çakışmasını
-    /// da ortadan kaldırır.
+    /// The dialog is `take`n out of the state and put back only if it needs
+    /// to stay open; this makes forgetting to close it impossible and also
+    /// eliminates a borrow conflict.
     fn show_dialog(&mut self, ctx: &Context) {
         let Some(dialog) = self.dialog.take() else {
             return;
@@ -829,18 +869,18 @@ impl BackupApp {
 
         self.dialog = keep;
         if saved {
-            // Ölçek kaydedildikten sonra yürürlüğe girmeli; `set_zoom_factor`
-            // bir sonraki karede etkili oluyor ve yeniden çizim istiyor.
+            // Must take effect after the scale is saved; `set_zoom_factor`
+            // becomes effective on the next frame and requests a repaint.
             ctx.set_zoom_factor(self.config.ui_scale().unwrap_or_else(|| auto_zoom(ctx)));
             self.rescan_maps();
         }
     }
 
-    /// Otomatik yedekleme turunu değerlendirir.
+    /// Evaluates the automatic backup round.
     ///
-    /// Zamanlayıcı egui'nin kendi mekanizmasıyla: uygulama boştayken kare
-    /// çizilmediği için düz bir sayaç hiç ilerlemezdi. `request_repaint_after`
-    /// vakti geldiğinde bir kare uyandırıyor.
+    /// The timer runs on egui's own mechanism: since no frame is painted
+    /// while the app is idle, a plain counter would never advance.
+    /// `request_repaint_after` wakes a frame when the time comes.
     fn poll_auto_backup(&mut self, ctx: &Context) {
         let Some(interval) = self.config.auto_backup_interval() else {
             self.next_auto_backup = None;
@@ -855,16 +895,18 @@ impl BackupApp {
             return;
         }
 
-        // Vakti geldi. Elle başlatılmış bir iş sürüyorsa tur atlanıyor: otomatik
-        // yedek kullanıcının başlattığı işi asla kesmemeli.
+        // Time's up. If a manually started task is still running, the round
+        // is skipped: an automatic backup must never interrupt a task the
+        // user started.
         self.next_auto_backup = Some(now + interval);
         ctx.request_repaint_after(interval);
         if self.task.is_some() {
             return;
         }
 
-        // Hedef seçili save. Öngörülebilir olsun diye: "en son değişeni bul"
-        // davranışı kullanıcının beklemediği yerde disk doldurur.
+        // The target is the selected save. For predictability: a "find the
+        // most recently changed one" behavior fills up the disk somewhere
+        // the user doesn't expect.
         let (Some(source), Some(save), Some(map)) = (
             self.selected_save_path(),
             self.selected_save_name().map(str::to_string),
@@ -873,19 +915,27 @@ impl BackupApp {
             return;
         };
 
-        let mut name = source.clone().into_os_string();
-        name.push(format!("{}{}", ops::BACKUP_MARKER, ops::timestamp_suffix()));
-        let destination = ops::unique_path(PathBuf::from(name), PathKind::Dir);
-        let map_dir = self.saves_root.join(map);
+        let map_dir = self.saves_root.join(map.clone());
         let keep = self.config.auto_backup_keep();
 
-        log::info!("Otomatik yedek {source:?} -> {destination:?}");
         self.task_is_automatic = true;
-        // İptal edilebilir: kullanıcı ilerleme penceresinden durdurabilmeli.
+        // Cancellable: the user should be able to stop it from the progress window.
         self.start(ctx, TaskKind::Backup, true, move |sink| {
+            // Compute destination in the worker thread, inside catch_unwind's scope.
+            let mut name = source.clone().into_os_string();
+            name.push(format!("{}{}", ops::BACKUP_MARKER, ops::timestamp_suffix()));
+            let destination = ops::unique_path(PathBuf::from(name), PathKind::Dir)?;
+
+            log::info!(
+                "Otomatik yedek {} -> {}",
+                source.display(),
+                destination.display()
+            );
+
             ops::copy_save(&source, &destination, sink)?;
-            // Budama yedeğin hemen ardından, aynı iş parçacığında: arayüzün
-            // sırasını beklemesi için bir neden yok ve hata yolu tek yerde kalıyor.
+            // Pruning happens right after the backup, on the same thread:
+            // there's no reason to wait for the UI's turn, and the error path
+            // stays in one place.
             if let Some(keep) = keep {
                 let removed = ops::prune_backups(&map_dir, &save, keep)?;
                 if removed > 0 {
@@ -900,23 +950,34 @@ impl BackupApp {
         match action {
             PendingAction::Delete(sources) => {
                 log::info!("Sil {sources:?}");
-                // İptal edilebilir değil: yarıda kesilmiş bir silme, kısmen
-                // silinmiş bir save bırakır.
+                // Not cancellable: a delete interrupted midway leaves a
+                // partially deleted save.
                 self.start(ctx, TaskKind::Delete, false, move |sink| {
                     ops::delete_saves(&sources, sink)
                 });
             }
             PendingAction::DeleteBackup(source) => {
-                log::info!("Yedek sil {source:?}");
+                log::info!("Yedek sil {}", source.display());
                 self.start(ctx, TaskKind::Delete, false, move |sink| {
                     ops::delete_save(&source, sink)
                 });
             }
-            PendingAction::Restore(backup, save, safety) => {
-                log::info!("Geri yükle {backup:?} -> {save:?} (önceki hâl {safety:?})");
-                // İptal edilebilir: `restore_save` yarıda kesilirse eski save'i
-                // yerine koyuyor, dolayısıyla iptal veri kaybettirmiyor.
+            PendingAction::Restore(backup, save, timestamp) => {
+                // Cancellable: if `restore_save` is interrupted midway, it
+                // puts the old save back in place, so cancelling doesn't lose
+                // data.
                 self.start(ctx, TaskKind::Restore, true, move |sink| {
+                    // Compute safety name in the worker thread, inside catch_unwind's scope.
+                    let mut safety_name = save.clone().into_os_string();
+                    safety_name.push(format!("{}{timestamp}", ops::BACKUP_MARKER));
+                    let safety = ops::unique_path(PathBuf::from(safety_name), PathKind::Dir)?;
+
+                    log::info!(
+                        "Geri yükle {} -> {} (önceki hâl {})",
+                        backup.display(),
+                        save.display(),
+                        safety.display()
+                    );
                     ops::restore_save(&backup, &save, &safety, sink)
                 });
             }
@@ -930,9 +991,9 @@ impl eframe::App for BackupApp {
         self.poll_task();
         self.poll_auto_backup(&ctx);
 
-        // Bir işlem sürerken bütün eylemler kapalı. Python'un
-        // `_set_actions_enabled(False)` çağrısının karşılığı, ama tek yerde ve
-        // yeni bir düğme eklendiğinde unutulması mümkün değil.
+        // All actions are disabled while a task is running. The counterpart
+        // of Python's `_set_actions_enabled(False)` call, but in one place,
+        // and it can't be forgotten when a new button is added.
         let idle = self.task.is_none();
 
         egui::Panel::top("header").show(ui, |ui| {
@@ -941,11 +1002,11 @@ impl eframe::App for BackupApp {
             ui.add_space(4.0);
         });
 
-        // Alt paneller eklendikleri sırayla aşağıdan yukarı yığılır: önce
-        // eklenen en altta kalır. Python'un yerleşiminde de durum etiketi en
-        // altta, düğmeler onun üstünde.
-        // `as_deref`, `clone` değil: kapanış `self`'i değil yalnızca dizgeyi
-        // yakalıyor, dolayısıyla kare başına bir `String` ayırması gitmiş oluyor.
+        // Bottom panels stack from bottom to top in the order they're added:
+        // the first one added stays at the bottom. In Python's layout too,
+        // the status label is at the bottom and the buttons sit above it.
+        // `as_deref`, not `clone`: the closure captures only the string, not
+        // `self`, so a per-frame `String` allocation is avoided.
         if let Some(status) = self.status.as_deref() {
             egui::Panel::bottom("status").show(ui, |ui| {
                 ui.add_space(4.0);
@@ -954,11 +1015,12 @@ impl eframe::App for BackupApp {
             });
         }
 
-        // Eylem düğmeleri **panel** olarak çiziliyor, merkez panelin içinde
-        // değil. egui panellere alanı merkez panelden önce dağıtır; düğmeler
-        // merkez panelde listelerin altına konduğunda, `auto_shrink([false,
-        // false])` ile çizilen kaydırma alanları bütün dikey alanı yiyor ve
-        // düğmeler pencerenin dışına taşıyordu.
+        // The action buttons are painted as a **panel**, not inside the
+        // central panel. egui allocates space to panels before the central
+        // panel; when the buttons were placed under the lists in the central
+        // panel, the scroll areas painted with `auto_shrink([false, false])`
+        // consumed the entire vertical space and the buttons overflowed past
+        // the window.
         egui::Panel::bottom("actions").show(ui, |ui| {
             ui.add_space(6.0);
             ui.add_enabled_ui(idle, |ui| self.actions(ui, &ctx));
@@ -974,15 +1036,16 @@ impl eframe::App for BackupApp {
     }
 }
 
-/// Ölçek ayarlanmamışken monitör boyutundan tahmin edilen değer.
+/// The value estimated from the monitor size when no scale has been set.
 ///
-/// egui yazı tipi boyutlarını mantıksal piksel olarak sabitler (gövde 13 px) ve
-/// ölçeği yalnızca pencere yöneticisinden alır. Masaüstü ölçeklemesi %100 olan
-/// 1440p ve üstü panellerde bu, Python/Qt sürümüne göre belirgin biçimde küçük
-/// bir arayüz demek — Qt orada sistem yazı tipi boyutunu da hesaba katıyordu.
+/// egui fixes font sizes in logical pixels (body text 13 px) and takes the
+/// scale only from the window manager. On 1440p-and-up panels with desktop
+/// scaling at 100%, this means a noticeably smaller interface compared to the
+/// Python/Qt version — Qt there also factored in the system font size.
 ///
-/// Pencere yöneticisi zaten ölçekliyorsa (HiDPI dizüstü, `native` > 1) ikinci kez
-/// büyütmüyoruz: orada metin fiziksel olarak zaten yeterince büyük.
+/// If the window manager is already scaling (`HiDPI` laptop, `native` > 1) we
+/// don't magnify a second time: there, the text is already physically large
+/// enough.
 fn auto_zoom(ctx: &Context) -> f32 {
     let (monitor, native) = ctx.input(|input| {
         let viewport = input.viewport();
@@ -995,10 +1058,11 @@ fn auto_zoom(ctx: &Context) -> f32 {
     }
 }
 
-/// Tek düğmeli bir mesaj penceresi çizer; düğmeye basıldıysa `true` döner.
+/// Paints a single-button message window; returns `true` if the button was pressed.
 ///
-/// Bilgi ve hata pencereleri başlık satırı dışında birebir aynıydı. Tek yerde
-/// olmaları, genişliğin ve boşlukların ikisinde ayrışmasını da imkânsız kılıyor.
+/// Info and error windows were identical aside from the heading. Living in
+/// one place makes it impossible for the width and spacing to diverge
+/// between the two as well.
 fn message_modal(
     ctx: &Context,
     id: &'static str,
@@ -1020,22 +1084,22 @@ fn message_modal(
     closed
 }
 
-/// Çalışan iş parçacığının arayüzü uyandırması için.
+/// For a running worker thread to wake up the UI.
 fn wake(ctx: &Context) -> task::Wake {
     let ctx = ctx.clone();
     Arc::new(move || ctx.request_repaint())
 }
 
-/// Durum satırında kullanılan "şu an" etiketi.
+/// The "current time" label used in the status line.
 fn now_label() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
-/// Yedeği listede gösterilecek biçime çevirir.
+/// Converts a backup into the form shown in the list.
 ///
-/// Klasör adı değil tarih gösteriliyor: `SaveA_backup_2026.08.16-14.30.00`
-/// kullanıcıya hiçbir şey anlatmıyor, "16.08.2026 14:30:00" anlatıyor. Aynı
-/// saniyedeki ikinci yedek sayacıyla ayrılır.
+/// The date is shown, not the folder name: `SaveA_backup_2026.08.16-14.30.00`
+/// tells the user nothing, "16.08.2026 14:30:00" does. A second backup within
+/// the same second is distinguished by its counter.
 fn format_backup(parsed: &ops::BackupName) -> String {
     let stamp = parsed.taken_at.format("%d.%m.%Y %H:%M:%S");
     match parsed.counter {
@@ -1044,10 +1108,10 @@ fn format_backup(parsed: &ops::BackupName) -> String {
     }
 }
 
-/// Boş bir liste yerine açıklama çizer.
+/// Paints an explanation instead of an empty list.
 ///
-/// Boş bir çerçeve "yükleniyor mu, bozuk mu" sorusunu bıraktığı için tercih
-/// edilmedi.
+/// An empty frame was avoided because it leaves the question "is it loading,
+/// or broken?" unanswered.
 fn empty_list(ui: &mut Ui, text: &str) {
     egui::Frame::new()
         .fill(ui.visuals().extreme_bg_color)
@@ -1059,8 +1123,8 @@ fn empty_list(ui: &mut Ui, text: &str) {
         });
 }
 
-/// Liste satırının yüksekliği. `show_rows` sabit yükseklik ister; tema ve ölçek
-/// değiştiği için sabit yazılamaz.
+/// Height of a list row. `show_rows` wants a fixed height; it can't be
+/// hardcoded because the theme and scale change it.
 fn list_row_height(ui: &Ui) -> f32 {
     ui.text_style_height(&egui::TextStyle::Body)
         + ui.spacing().button_padding.y * 2.0
@@ -1071,13 +1135,14 @@ fn index_of(items: &[String], name: &str) -> Option<usize> {
     items.iter().position(|item| item == name)
 }
 
-/// Bir dizindeki **alt dizinlerin** adlarını sıralı döndürür.
+/// Returns the names of the **subdirectories** in a directory, sorted.
 ///
-/// **Python'dan küçük bir sapma.** Orada map listesi `entry.is_dir()` ile
-/// süzülüyor ama save listesi süzülmüyordu. Save'ler her zaman dizindir ve
-/// bütün işlemler bunu varsayar; süzülmemiş bir listede save klasörüne düşmüş
-/// başıboş bir dosya save gibi görünür ve "yedekle" dendiğinde ortaya boş bir
-/// dizin çıkardı — o da bir sonraki taramada gerçek bir save gibi listelenirdi.
+/// **A small deviation from Python.** There, the map list was filtered with
+/// `entry.is_dir()`, but the save list wasn't. Saves are always directories
+/// and every operation assumes this; in an unfiltered list, a stray file that
+/// landed in the save folder would look like a save, and "back it up" would
+/// produce an empty directory — which would then be listed as a real save on
+/// the next scan.
 fn read_dir_names(path: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(path) else {
         return Vec::new();
@@ -1085,20 +1150,21 @@ fn read_dir_names(path: &Path) -> Vec<String> {
 
     let mut names: Vec<String> = entries
         .flatten()
-        // `file_type()` dizin girdisinin kendisinden okunur; girdi başına ayrı
-        // bir `stat` çağrısı gerekmez (Python'un `os.scandir` tercihiyle aynı).
-        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+        // `file_type()` is read from the directory entry itself; no separate
+        // `stat` call per entry is needed (the same as Python's preference
+        // for `os.scandir`).
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
     names
 }
 
-/// Çoklu seçime izin veren liste; seçim değiştiyse `true` döner.
+/// A list that allows multi-selection; returns `true` if the selection changed.
 ///
-/// Kurallar dosya yöneticilerindekiyle aynı, çünkü kullanıcının bildiği bunlar:
-/// düz tıklama yalnız o öğeyi seçer, `Ctrl` ekler/çıkarır, `Shift` çıpadan
-/// buraya kadarki aralığı seçer.
+/// The rules match those of file managers, because that's what the user
+/// already knows: a plain click selects only that item, `Ctrl` adds/removes,
+/// `Shift` selects the range from the anchor to here.
 fn multi_select_list(
     ui: &mut Ui,
     id: &str,
@@ -1145,8 +1211,8 @@ fn multi_select_list(
         };
         *selected = (low..=high).collect();
     } else if modifiers.command {
-        // `command`: Windows/Linux'ta Ctrl, macOS'ta ⌘ — egui ikisini burada
-        // birleştiriyor ve kullanıcı kendi platformunun tuşunu bulmuş oluyor.
+        // `command`: Ctrl on Windows/Linux, ⌘ on macOS — egui merges the two
+        // here, so the user ends up with their own platform's key.
         if !selected.remove(&index) {
             selected.insert(index);
         }
@@ -1170,9 +1236,9 @@ fn selectable_list(ui: &mut Ui, id: &str, items: &[String], selected: &mut Optio
             egui::ScrollArea::vertical()
                 .id_salt(id)
                 .auto_shrink([false, false])
-                // `show` değil `show_rows`: `show` görünmeyen satırlar için de
-                // widget kuruyordu. Yüzlerce save'i olan bir haritada bu, her
-                // karede boşa giden iş demek.
+                // `show_rows`, not `show`: `show` built widgets even for
+                // invisible rows. On a map with hundreds of saves, that meant
+                // wasted work every frame.
                 .show_rows(ui, row_height, items.len(), |ui, range| {
                     ui.set_min_width(ui.available_width());
                     for index in range {
@@ -1210,7 +1276,21 @@ mod tests {
         assert!(read_dir_names(&dir.path().join("nope")).is_empty());
     }
 
-    /// Verilen yapılandırmayla, sahte bir save ağacı üzerinde bir uygulama kurar.
+    /// An `Instant` from one second ago; simulates the automatic backup's
+    /// time having come.
+    ///
+    /// `checked_sub` is used so the subtraction doesn't overflow in a process
+    /// that started less than a second ago (at a zero point very close to
+    /// `Instant::now()`). In that edge case, the `Instant::now()` returned
+    /// instead still lies in the past relative to the moment
+    /// `poll_auto_backup` will read right after the call.
+    fn an_instant_a_second_ago() -> std::time::Instant {
+        std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now)
+    }
+
+    /// Sets up an app on a fake save tree, with the given configuration.
     fn app_with(config_edit: impl FnOnce(&mut Config)) -> (BackupApp, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let save = dir.path().join("Navezgane").join("SaveA");
@@ -1230,15 +1310,15 @@ mod tests {
 
     #[test]
     fn the_automatic_backup_fires_once_its_time_has_come() {
-        // Aralığın alt sınırı bir dakika, dolayısıyla entegrasyon testinde
-        // beklenemez. Burada vakit elle geçmişe alınıyor.
+        // The interval's lower bound is one minute, so it can't be waited
+        // for in an integration test. The time is manually rewound here.
         let ctx = Context::default();
         let (mut app, _dir) = app_with(|config| config.auto_backup_minutes = 1);
         app.selected_map = Some(0);
         app.rescan_saves();
         app.selected_saves.insert(0);
 
-        app.next_auto_backup = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        app.next_auto_backup = Some(an_instant_a_second_ago());
         app.poll_auto_backup(&ctx);
 
         assert!(app.task.is_some(), "otomatik yedek başlamadı");
@@ -1247,31 +1327,27 @@ mod tests {
 
     #[test]
     fn the_automatic_backup_skips_a_round_while_something_else_runs() {
-        // Kullanıcının başlattığı işi asla kesmemeli.
+        // Must never interrupt a task the user started.
         let ctx = Context::default();
         let (mut app, _dir) = app_with(|config| config.auto_backup_minutes = 1);
         app.selected_map = Some(0);
         app.rescan_saves();
         app.selected_saves.insert(0);
 
-        // Uzun sürecek sahte bir iş.
-        app.task = Some(task::spawn(
-            TaskKind::Export,
-            true,
-            Arc::new(|| {}),
-            |_sink| {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                Ok(())
-            },
-        ));
-        app.next_auto_backup = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        // A fake task that will take a while.
+        let noop_wake: task::Wake = Arc::new(|| {});
+        app.task = Some(task::spawn(TaskKind::Export, true, &noop_wake, |_sink| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Ok(())
+        }));
+        app.next_auto_backup = Some(an_instant_a_second_ago());
         app.poll_auto_backup(&ctx);
 
         assert!(
             !app.task_is_automatic,
             "süren işin üstüne otomatik yedek bindi"
         );
-        // Yine de bir sonraki tura yazılmış olmalı.
+        // Should still be written for the next round though.
         assert!(app.next_auto_backup.unwrap() > std::time::Instant::now());
     }
 
@@ -1279,7 +1355,7 @@ mod tests {
     fn the_automatic_backup_stays_idle_without_a_selection() {
         let ctx = Context::default();
         let (mut app, _dir) = app_with(|config| config.auto_backup_minutes = 1);
-        app.next_auto_backup = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        app.next_auto_backup = Some(an_instant_a_second_ago());
         app.poll_auto_backup(&ctx);
 
         assert!(app.task.is_none(), "seçim yokken yedek alındı");

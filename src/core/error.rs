@@ -1,22 +1,23 @@
 use std::path::{Path, PathBuf};
 
-/// Bir save işleminin başarısızlık nedeni.
+/// The reason a save operation failed.
 ///
-/// `Cancelled` bilerek bir hata varyantı: Python'daki `OperationCancelled`
-/// istisnasının karşılığı ve `?` ile çağrı yığınının tepesine kadar taşınıyor.
-/// Çağıran tarafta temiz bir duruş olarak ele alınır, hata olarak değil.
+/// `Cancelled` is deliberately an error variant: it's the counterpart of
+/// Python's `OperationCancelled` exception and propagates via `?` up to the
+/// top of the call stack. The caller treats it as a clean stop, not an error.
 #[derive(Debug, thiserror::Error)]
 pub enum OpError {
     #[error("işlem iptal edildi")]
     Cancelled,
 
-    /// Hangi yolun başarısız olduğunu taşır. Çıplak bir `io::Error` "dosya
-    /// bulunamadı" der ama hangi dosya olduğunu söylemez; kullanıcıya bu haliyle
-    /// gösterilecek bir mesaj için bu yeterli değil.
+    /// Carries which path failed. A bare `io::Error` says "file not found"
+    /// but not which file; that's not enough for a message shown to the user
+    /// as-is.
     ///
-    /// `{path:?}` bilerek `Display` değil: bu mesaj günlüğe de yazılıyor ve
-    /// Linux'ta dosya adı satır sonu içerebilir. Kaçış tek yerde, kaynağında
-    /// yapılıyor; böylece `OpError`'u loglayan her çağrı kendiliğinden güvenli.
+    /// `{path:?}` is deliberately not `Display`: this message is also
+    /// written to the log, and on Linux a file name can contain a newline.
+    /// Escaping happens in one place, at the source; every call that logs an
+    /// `OpError` is automatically safe as a result.
     #[error("{path:?}: {source}")]
     Io {
         path: PathBuf,
@@ -30,43 +31,60 @@ pub enum OpError {
     #[error("arşiv boş")]
     EmptyArchive,
 
-    /// Arşivin **kendi bildirdiği** boyut sınırın üzerinde.
+    /// The archive's **own declared** size is over the limit.
     #[error("arşiv {} GB'a açılıyor, {} GB sınırının üzerinde", as_gb(*actual), as_gb(*limit))]
     TooLarge { actual: u64, limit: u64 },
 
-    /// Arşiv bildirdiğinden fazlasını açtı ve sınır çıkarma sırasında aşıldı.
+    /// The archive extracted more than it declared, and the limit was
+    /// exceeded during extraction.
     ///
-    /// [`OpError::TooLarge`]'dan ayrı bir varyant, çünkü orada gerçek boyut
-    /// biliniyor; burada işlem sınıra varır varmaz durdurulduğu için bilinmiyor.
-    /// Tek bir varyantla ikisini anlatmak, mesajın yalan söylemesi demekti.
+    /// A separate variant from [`OpError::TooLarge`], because there the
+    /// actual size is known; here it isn't, since the operation is stopped
+    /// the moment it hits the limit. Describing both with a single variant
+    /// would mean the message lies.
     #[error("arşiv bildirdiğinden büyük: {} GB sınırı çıkarma sırasında aşıldı", as_gb(*limit))]
     ExtractionExceededLimit { limit: u64 },
 
-    /// Hedefte, arşivin üst düzey adlarıyla çakışan girdiler var.
+    /// The destination has entries that clash with the archive's top-level
+    /// names.
     ///
-    /// Adlar taşınıyor: arayüz hangi save'lerin çakıştığını gösterebilmeli.
+    /// Names are carried along: the UI should be able to show which saves
+    /// clash.
     #[error("hedefte aynı adlı girdiler var: {}", .0.join(", "))]
     Conflicts(Vec<String>),
 
-    /// Arşivde hedef dizinin dışına yazmaya çalışan bir girdi var.
+    /// The archive contains an entry that tries to write outside the target
+    /// directory.
     ///
-    /// `{0:?}` bilerek: bu dize tümüyle arşivi üretenin denetiminde ve mesaj
-    /// günlüğe de yazılıyor. `Display` ile yazılsaydı, adında satır sonu olan bir
-    /// girdi günlük dosyasına sahte kayıt satırları ekleyebilirdi.
+    /// `{0:?}` deliberately: this string is entirely under the control of
+    /// whoever produced the archive, and the message is also written to the
+    /// log. If written with `Display`, an entry whose name contains a
+    /// newline could inject forged log lines into the log file.
     #[error("arşivde güvenli olmayan yol: {0:?}")]
     UnsafePath(String),
+
+    /// A million consecutively numbered candidates (`_2` through
+    /// `_1_000_001`) were all already taken.
+    ///
+    /// `{path:?}` deliberately: this message is also written to the log, and
+    /// on Linux a file name can contain a newline.
+    #[error("{path:?} için boş bir isim bulunamadı")]
+    NoUniqueName { path: PathBuf },
 }
 
 impl OpError {
-    /// `io::Error`'u yol bilgisiyle sarmalamak için kısa yol.
+    /// Shortcut for wrapping an `io::Error` with path information.
     ///
-    /// Kullanımı: `fs::copy(a, b).map_err(OpError::io(&b))?`
+    /// Usage: `fs::copy(a, b).map_err(OpError::io(&b))?`
     pub fn io(path: impl AsRef<Path>) -> impl FnOnce(std::io::Error) -> Self {
         let path = path.as_ref().to_path_buf();
         move |source| OpError::Io { path, source }
     }
 }
 
+// Display-only GB figure for an error message; byte counts here are file
+// sizes, far below 2^53, so the f64 conversion is exact.
+#[allow(clippy::cast_precision_loss)]
 fn as_gb(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / 1024.0_f64.powi(3))
 }
@@ -88,8 +106,9 @@ mod tests {
 
     #[test]
     fn a_path_with_a_newline_cannot_forge_a_log_line() {
-        // Linux'ta dosya adı satır sonu içerebilir. Bu mesaj günlüğe yazılıyor;
-        // kaçış olmadan sahte bir kayıt satırı üretilebilirdi.
+        // On Linux a file name can contain a newline. This message is
+        // written to the log; without escaping, a forged log line could be
+        // produced.
         let err = OpError::io("/tmp/Save\n[2026-08-17] ERROR sahte")(std::io::Error::other("x"));
         let text = err.to_string();
         assert!(!text.contains('\n'), "satır bölünüyor: {text}");
@@ -98,9 +117,23 @@ mod tests {
 
     #[test]
     fn an_unsafe_archive_name_with_a_newline_is_escaped() {
-        // Bu dize tümüyle arşivi üretenin denetiminde.
+        // This string is entirely under the control of whoever produced the
+        // archive.
         let err = OpError::UnsafePath("evil\n[2026-08-17] INFO sahte".to_string());
         assert!(!err.to_string().contains('\n'), "{err}");
+    }
+
+    #[test]
+    fn a_no_unique_name_path_with_a_newline_cannot_forge_a_log_line() {
+        // Same escaping requirement as the `Io` variant: this message is
+        // written to the log, and on Linux a file name can contain a
+        // newline.
+        let err = OpError::NoUniqueName {
+            path: PathBuf::from("/tmp/Save\n[2026-08-17] ERROR sahte"),
+        };
+        let text = err.to_string();
+        assert!(!text.contains('\n'), "satır bölünüyor: {text}");
+        assert!(text.contains("\\n"), "{text}");
     }
 
     #[test]
