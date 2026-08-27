@@ -6,6 +6,18 @@ description = "7 Days to Die save yedekleme aracı"
 license = "MIT"
 repository = "https://github.com/umityatarkalkmaz/7DaysToBackup-rust"
 
+# Hiçbir yerde `unsafe` kullanılmıyor (grep doğrulandı); bu satır ileride
+# sessizce bir `unsafe` blok/fonksiyon eklenmesini derleme hatasına çevirir.
+[lints.rust]
+unsafe_code = "forbid"
+
+# CI zaten `cargo clippy --all-targets -- -D warnings` çalıştırıyor; buradaki
+# `warn` seviyesi CI'da o `-D warnings` ile sert hataya dönüşürken yerelde ve
+# rust-analyzer'da uyarı olarak kalır. `priority = -1` gelecekte eklenecek
+# tekil clippy kurallarının bu grup ayarını ezebilmesi için gerekli.
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
 [profile.release]
 lto = true
 codegen-units = 1
