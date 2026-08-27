@@ -42,6 +42,55 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      # Cargo.toml documents three deliberate feature trims (eframe glow-only,
+      # egui without default_fonts, zip deflate-only) that keep whole
+      # dependency subgraphs out of the binary. Nothing else stops a future
+      # feature-flag edit from silently pulling them back in, so assert their
+      # absence directly. `cargo tree -e normal` applies real feature
+      # resolution, unlike Cargo.lock, which also records unactivated optional
+      # dependencies (e.g. wgpu-core/wgpu-hal/naga are present in the lock
+      # file today even though they are not built). This step runs only here,
+      # not in the test matrix, because `cargo tree -e normal` is host-target
+      # sensitive.
+      - name: Verify dependency feature trims
+        run: |
+          set -euo pipefail
+          tree_output="$(cargo tree -e normal)"
+          fail=0
+          check_absent() {
+            local crate="$1" reason="$2"
+            # Match "<crate> v<digit>" so a name can't be fooled by a prefix of
+            # a longer crate name (e.g. `zstd` must not match `zstd-sys`, and
+            # `deflate64` must not be found via a substring match against the
+            # unrelated `fdeflate` crate that is legitimately in the tree).
+            if grep -E "(^|── )${crate} v[0-9]" <<< "$tree_output" > /dev/null; then
+              echo "::error::dependency trim regressed: '${crate}' reappeared in cargo tree (${reason})"
+              fail=1
+            fi
+          }
+          # eframe is built with default-features=false (glow instead of wgpu);
+          # see the eframe comment in Cargo.toml. These are the wgpu backend
+          # crates that trim keeps out.
+          check_absent wgpu-core  "eframe default-features=false / glow-only trim"
+          check_absent wgpu-hal   "eframe default-features=false / glow-only trim"
+          check_absent naga      "eframe default-features=false / glow-only trim"
+          # zip is restricted to the deflate-flate2-zlib-rs feature only; see
+          # the zip comment in Cargo.toml. These are the other compression
+          # method crates its default features would otherwise pull in.
+          check_absent zstd       "zip deflate-only trim"
+          check_absent zstd-sys   "zip deflate-only trim"
+          check_absent bzip2      "zip deflate-only trim"
+          check_absent aes        "zip deflate-only trim"
+          check_absent lzma-rust2 "zip deflate-only trim"
+          check_absent deflate64  "zip deflate-only trim"
+          check_absent ppmd-rust  "zip deflate-only trim"
+          # Not checked here: egui's default_fonts trim (2 fonts vs 4). It
+          # cannot be expressed via cargo tree -- epaint_default_fonts is one
+          # crate regardless of how many of its font constants are
+          # referenced. That trim is guarded instead by the skrifa
+          # dev-dependency font-coverage test.
+          exit $fail
+
   test:
     name: Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
