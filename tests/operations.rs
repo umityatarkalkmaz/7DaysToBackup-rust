@@ -427,11 +427,11 @@ fn exported_entries_use_forward_slashes() {
 
     let file = fs::File::open(&zip_path).unwrap();
     let archive = zip::ZipArchive::new(file).unwrap();
-    let names: Vec<_> = archive.file_names().collect();
+    let names: Vec<_> = archive.file_names().collect::<Result<_, _>>().unwrap();
 
     assert!(names.iter().all(|name| !name.contains('\\')), "{names:?}");
     assert!(
-        names.contains(&"SaveA/Region/r.0.7rg"),
+        names.iter().any(|name| name == "SaveA/Region/r.0.7rg"),
         "arşiv kökünde save adı yok: {names:?}"
     );
 }
@@ -864,10 +864,15 @@ fn import_stops_an_archive_that_writes_more_than_it_declared() {
     // The declared 4 bytes are under the 1 KB limit: the pre-check lets the archive through.
     let error = ops::import_save(&zip_path, &target, 1024, &NoopSink).unwrap_err();
 
-    assert!(
-        matches!(error, OpError::ExtractionExceededLimit { .. }),
-        "{error}"
-    );
+    // Since zip 9 the reader enforces the declared size itself and fails with
+    // `InvalidData` before our byte budget is reached. Either guard stopping
+    // the archive is a pass; what matters is that it is refused and rolled back.
+    let stopped = match &error {
+        OpError::ExtractionExceededLimit { .. } => true,
+        OpError::Io { source, .. } => source.kind() == std::io::ErrorKind::InvalidData,
+        _ => false,
+    };
+    assert!(stopped, "{error}");
     assert_eq!(
         fs::read_dir(&target).unwrap().count(),
         0,
