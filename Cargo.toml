@@ -61,8 +61,8 @@ open = "5.4.1"
 # 256 KB eder, PNG 24 KB. Saf Rust, küçük.
 png = "0.18.1"
 rfd = "0.17.2"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tempfile = "3.27.0"
 thiserror = "2.0.20"
 walkdir = "2.5.0"
@@ -76,7 +76,7 @@ walkdir = "2.5.0"
 #
 # Bedeli: 7-Zip ile LZMA/zstd seçilerek üretilmiş bir arşiv artık açılamaz;
 # sessizce değil, `OpError::Zip` mesajıyla reddedilir.
-zip = { version = "8.6.0", default-features = false, features = [
+zip = { version = "9.9.0", default-features = false, features = [
     "deflate-flate2-zlib-rs",
 ] }
 

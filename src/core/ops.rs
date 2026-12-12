@@ -746,7 +746,10 @@ fn conflicts_in<R: io::Read + io::Seek>(
     target_dir: &Path,
 ) -> Vec<String> {
     let mut top_level = std::collections::BTreeSet::new();
-    for name in archive.file_names() {
+    // A name that does not decode is skipped here: `enclosed_name()` returns
+    // `None` for it, so `import_save` rejects the archive as `UnsafePath`
+    // before it can overwrite anything.
+    for name in archive.file_names().filter_map(Result::ok) {
         if name.trim().is_empty() {
             continue;
         }
@@ -922,9 +925,9 @@ pub fn import_save(
         sink.tick(index as u64 + 1, total)?;
 
         let mut entry = archive.by_index(index)?;
-        let relative = entry
-            .enclosed_name()
-            .ok_or_else(|| OpError::UnsafePath(entry.name().to_string()))?;
+        let relative = entry.enclosed_name().ok_or_else(|| {
+            OpError::UnsafePath(String::from_utf8_lossy(entry.name_raw()).into_owned())
+        })?;
         guard.record(&relative);
 
         let output = target_dir.join(&relative);
