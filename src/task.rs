@@ -25,9 +25,6 @@ use std::time::{Duration, Instant};
 /// visibly smooth progress.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(33);
 
-/// The message used when the thread dies without any notice.
-const WORKER_DIED: &str = "arka plan işlemi beklenmedik şekilde sonlandı";
-
 /// The callback that asks the interface to repaint.
 ///
 /// `ctx.request_repaint()` in production, an empty closure in tests.
@@ -44,20 +41,20 @@ pub enum TaskKind {
 }
 
 /// Messages going from the running thread to the interface.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum TaskEvent {
     Progress { done: u64, total: u64 },
     Finished,
     Cancelled,
-    Failed(String),
+    Failed(OpError),
 }
 
 /// The final result of an operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Outcome {
     Success(TaskKind),
     Cancelled,
-    Error(String),
+    Error(OpError),
 }
 
 /// The [`ProgressSink`] given to the running thread.
@@ -179,8 +176,8 @@ impl TaskHandle {
                 }
                 Ok(TaskEvent::Finished) => return Some(self.settle(Outcome::Success(self.kind))),
                 Ok(TaskEvent::Cancelled) => return Some(self.settle(Outcome::Cancelled)),
-                Ok(TaskEvent::Failed(message)) => {
-                    return Some(self.settle(Outcome::Error(message)));
+                Ok(TaskEvent::Failed(error)) => {
+                    return Some(self.settle(Outcome::Error(error)));
                 }
                 Err(TryRecvError::Empty) => return None,
                 // The thread died without sending a single message. Without
@@ -189,7 +186,7 @@ impl TaskHandle {
                 // happen because Qt caught the exception and turned it into a
                 // `failed` signal.
                 Err(TryRecvError::Disconnected) => {
-                    return Some(self.settle(Outcome::Error(WORKER_DIED.to_string())));
+                    return Some(self.settle(Outcome::Error(OpError::WorkerDied)));
                 }
             }
         }
@@ -225,8 +222,8 @@ where
         let event = match std::panic::catch_unwind(AssertUnwindSafe(|| work(&sink))) {
             Ok(Ok(())) => TaskEvent::Finished,
             Ok(Err(OpError::Cancelled)) => TaskEvent::Cancelled,
-            Ok(Err(error)) => TaskEvent::Failed(error.to_string()),
-            Err(panic) => TaskEvent::Failed(panic_message(&panic)),
+            Ok(Err(error)) => TaskEvent::Failed(error),
+            Err(panic) => TaskEvent::Failed(OpError::WorkerPanicked(panic_message(&panic))),
         };
 
         let _ = sender.send(event);
@@ -247,12 +244,11 @@ where
 }
 
 fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
-    let detail = panic
+    panic
         .downcast_ref::<&str>()
         .map(|text| (*text).to_string())
         .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "bilinmeyen neden".to_string());
-    format!("arka plan işlemi çöktü: {detail}")
+        .unwrap_or_else(|| "unknown reason".to_string())
 }
 
 #[cfg(test)]
@@ -270,7 +266,10 @@ mod tests {
             if let Some(outcome) = handle.poll() {
                 return outcome;
             }
-            assert!(Instant::now() < deadline, "işlem zamanında bitmedi");
+            assert!(
+                Instant::now() < deadline,
+                "the operation did not finish in time"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -278,7 +277,10 @@ mod tests {
     #[test]
     fn successful_work_reports_its_kind() {
         let mut handle = spawn(TaskKind::Backup, true, &silent(), |_sink| Ok(()));
-        assert_eq!(wait(&mut handle), Outcome::Success(TaskKind::Backup));
+        assert!(matches!(
+            wait(&mut handle),
+            Outcome::Success(TaskKind::Backup)
+        ));
     }
 
     #[test]
@@ -288,7 +290,10 @@ mod tests {
             sink.tick(10, 10)?;
             Ok(())
         });
-        assert_eq!(wait(&mut handle), Outcome::Success(TaskKind::Export));
+        assert!(matches!(
+            wait(&mut handle),
+            Outcome::Success(TaskKind::Export)
+        ));
         // The final step is sent without getting caught by throttling.
         assert_eq!(handle.progress(), (10, 10));
     }
@@ -299,8 +304,8 @@ mod tests {
             Err(OpError::EmptyArchive)
         });
         match wait(&mut handle) {
-            Outcome::Error(message) => assert!(message.contains("boş"), "{message}"),
-            other => panic!("beklenen hata, gelen: {other:?}"),
+            Outcome::Error(error) => assert!(matches!(error, OpError::EmptyArchive), "{error}"),
+            other => panic!("expected an error, got: {other:?}"),
         }
     }
 
@@ -327,7 +332,7 @@ mod tests {
         }
         handle.cancel();
 
-        assert_eq!(wait(&mut handle), Outcome::Cancelled);
+        assert!(matches!(wait(&mut handle), Outcome::Cancelled));
     }
 
     #[test]
@@ -338,7 +343,10 @@ mod tests {
         });
         handle.cancel();
         assert!(!handle.cancel.load(Ordering::Relaxed));
-        assert_eq!(wait(&mut handle), Outcome::Success(TaskKind::Delete));
+        assert!(matches!(
+            wait(&mut handle),
+            Outcome::Success(TaskKind::Delete)
+        ));
     }
 
     #[test]
@@ -378,13 +386,13 @@ mod tests {
     #[test]
     fn a_panicking_task_surfaces_as_an_error_rather_than_hanging() {
         let mut handle = spawn(TaskKind::Backup, true, &silent(), |_sink| {
-            panic!("çekirdekte bir hata");
+            panic!("a bug in the core");
         });
         match wait(&mut handle) {
-            Outcome::Error(message) => {
-                assert!(message.contains("çekirdekte bir hata"), "{message}");
+            Outcome::Error(OpError::WorkerPanicked(detail)) => {
+                assert!(detail.contains("a bug in the core"), "{detail}");
             }
-            other => panic!("beklenen hata, gelen: {other:?}"),
+            other => panic!("expected a panic report, got: {other:?}"),
         }
     }
 
@@ -408,14 +416,20 @@ mod tests {
             settled: false,
         };
 
-        assert_eq!(handle.poll(), Some(Outcome::Error(WORKER_DIED.to_string())));
+        assert!(matches!(
+            handle.poll(),
+            Some(Outcome::Error(OpError::WorkerDied))
+        ));
     }
 
     #[test]
     fn poll_is_idempotent_once_settled() {
         let mut handle = spawn(TaskKind::Backup, true, &silent(), |_sink| Ok(()));
-        assert_eq!(wait(&mut handle), Outcome::Success(TaskKind::Backup));
-        assert_eq!(handle.poll(), None);
+        assert!(matches!(
+            wait(&mut handle),
+            Outcome::Success(TaskKind::Backup)
+        ));
+        assert!(handle.poll().is_none());
     }
 
     #[test]
@@ -427,7 +441,11 @@ mod tests {
         assert_eq!(handle.fraction(), None);
 
         handle.reported = true;
-        assert_eq!(handle.fraction(), Some(1.0), "boş save tamamlanmış sayılır");
+        assert_eq!(
+            handle.fraction(),
+            Some(1.0),
+            "an empty save counts as complete"
+        );
 
         handle.done = 1;
         handle.total = 4;

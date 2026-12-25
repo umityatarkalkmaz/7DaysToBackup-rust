@@ -110,13 +110,16 @@ impl Config {
             Ok(text) => text,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Self::default(),
             Err(err) => {
-                log::warn!("Ayar dosyası okunamadı ({}): {err}", path.display());
+                log::warn!(
+                    "Could not read the settings file ({}): {err}",
+                    path.display()
+                );
                 return Self::default();
             }
         };
 
         serde_json::from_str(&text).unwrap_or_else(|err| {
-            log::warn!("Ayar dosyası bozuk ({}): {err}", path.display());
+            log::warn!("The settings file is damaged ({}): {err}", path.display());
             Self::default()
         })
     }
@@ -139,7 +142,10 @@ impl Config {
         let directory = path.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("ayar yolunun üst dizini yok: {}", path.display()),
+                format!(
+                    "the settings path has no parent directory: {}",
+                    path.display()
+                ),
             )
         })?;
         std::fs::create_dir_all(directory)?;
@@ -238,7 +244,7 @@ mod tests {
             };
             match config.ui_scale() {
                 None => {}
-                Some(value) => panic!("{hostile} otomatik moda düşmeliydi, gelen: {value}"),
+                Some(value) => panic!("{hostile} should fall back to automatic, got: {value}"),
             }
         }
 
@@ -248,7 +254,7 @@ mod tests {
                 ui_scale: raw,
                 ..Default::default()
             };
-            assert_eq!(config.ui_scale(), Some(expected), "ham değer {raw}");
+            assert_eq!(config.ui_scale(), Some(expected), "raw value {raw}");
         }
     }
 

@@ -122,8 +122,13 @@ Ayrıntılı günlük için `SEVENDAYS_DEBUG=1` ile çalıştırın.
   gerekmez; silinen bir save seçimden kendiliğinden düşer.
 - **Save listesi yalnızca dizinleri gösterir.** Map klasörüne düşmüş başıboş bir
   dosya save gibi görünmez.
-- **Hedefin dışına yazmaya çalışan zip reddedilir.** Yol içinde `..` taşıyan bir
-  arşiv sessizce kırpılıp içeri alınmaz; reddedilir ve nedeni söylenir.
+- **Hedefin dışına yazmaya çalışan zip reddedilir.** Yol içinde `..`, baştaki `/`
+  ya da sürücü harfi taşıyan bir arşiv sessizce kırpılıp içeri alınmaz; reddedilir
+  ve nedeni söylenir.
+- **İçe aktarma var olan bir save'e dokunmaz.** Aynı adlı save varsa işlem başlamaz;
+  iptal ya da hata hâlinde yalnızca o işlemin oluşturduğu dosyalar silinir.
+- **İşlem sürerken pencere kapatılırsa** uygulama işi iptal edip toparlamasını
+  bekler; geride yarım yedek kalmaz. Silme iptal edilemediği için bitmesi beklenir.
 - **Arşiv, bildirdiği boyuttan fazlasını açamaz.** Arşivin kendi beyan ettiği
   boyut yalan olabilir, o yüzden sınır gerçekten diske yazılan bayt üzerinden de
   uygulanır.

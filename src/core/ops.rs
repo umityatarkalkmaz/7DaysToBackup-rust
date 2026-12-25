@@ -230,7 +230,7 @@ fn walk_error(root: &Path) -> impl Fn(walkdir::Error) -> OpError + use<'_> {
             path,
             source: err
                 .into_io_error()
-                .unwrap_or_else(|| io::Error::other("dizin ağacında döngü var")),
+                .unwrap_or_else(|| io::Error::other("the directory tree contains a loop")),
         }
     }
 }
@@ -269,7 +269,7 @@ fn apply_mtime(source: &Path, target: &Path, mtime: filetime::FileTime) {
     }
 
     log::warn!(
-        "Değişiklik zamanı taşınamadı: {} -> {}",
+        "Could not carry over the modification time: {} -> {}",
         source.display(),
         target.display()
     );
@@ -482,7 +482,7 @@ pub fn copy_save(
         let relative = entry
             .path()
             .strip_prefix(source)
-            .expect("walkdir kökün altındaki yolları üretir")
+            .expect("walkdir only yields paths below its root")
             .to_path_buf();
 
         if entry.file_type().is_dir() {
@@ -612,7 +612,7 @@ pub fn prune_backups(map_dir: &Path, save: &str, keep: usize) -> Result<usize, O
     for (path, _) in found.into_iter().skip(keep) {
         match fs::remove_dir_all(&path) {
             Ok(()) => removed += 1,
-            Err(error) => log::warn!("Eski yedek silinemedi {}: {error}", path.display()),
+            Err(error) => log::warn!("Could not delete old backup {}: {error}", path.display()),
         }
     }
     Ok(removed)
@@ -699,7 +699,7 @@ pub fn export_saves(
         for path in walk_files(source)? {
             let relative = path
                 .strip_prefix(base)
-                .expect("walkdir kökün altındaki yolları üretir")
+                .expect("walkdir only yields paths below its root")
                 .to_path_buf();
             files.push((path, relative));
         }

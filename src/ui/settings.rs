@@ -188,7 +188,7 @@ impl SettingsState {
         match config.save(config_path) {
             Ok(()) => {
                 log::info!(
-                    "Ayarlar kaydedildi. custom_save_path={path:?} ui_scale={scale} \
+                    "Settings saved. custom_save_path={path:?} ui_scale={scale} \
                      auto_backup_minutes={} auto_backup_keep={}",
                     self.auto_backup_minutes,
                     self.auto_backup_keep
@@ -204,7 +204,7 @@ impl SettingsState {
                 config.ui_scale = previous_scale;
                 config.auto_backup_minutes = previous_minutes;
                 config.auto_backup_keep = previous_keep;
-                log::error!("Ayarlar kaydedilemedi: {error}");
+                log::error!("Could not save the settings: {error}");
                 self.error = Some(strings.settings_save_failed.to_string());
                 SettingsOutcome::Open
             }
@@ -224,7 +224,10 @@ impl SettingsState {
         };
 
         if !path.exists() {
-            log::warn!("Klasör açılamadı, yol yok: {}", path.display());
+            log::warn!(
+                "Could not open the folder, no such path: {}",
+                path.display()
+            );
             self.error = Some(fill1(strings.path_not_found, path.display()));
             return;
         }
@@ -233,9 +236,9 @@ impl SettingsState {
         // desktop session, the OS refuses); all of them are reported to the
         // user, and the window doesn't crash.
         match open::that_detached(&path) {
-            Ok(()) => log::info!("Klasör açıldı: {}", path.display()),
+            Ok(()) => log::info!("Opened folder: {}", path.display()),
             Err(error) => {
-                log::error!("Klasör açılamadı: {error}");
+                log::error!("Could not open the folder: {error}");
                 self.error = Some(fill1(strings.open_failed, error));
             }
         }

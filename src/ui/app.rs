@@ -359,9 +359,13 @@ impl BackupApp {
             self.status = Some(match outcome {
                 Outcome::Success(_) => fill1(strings.auto_backup_done, now_label()),
                 Outcome::Cancelled => strings.cancelled.to_string(),
-                Outcome::Error(message) => {
-                    log::error!("Otomatik yedekleme başarısız: {message}");
-                    format!("{} {message}", strings.backup_error)
+                Outcome::Error(error) => {
+                    log::error!("Automatic backup failed: {error}");
+                    format!(
+                        "{}: {}",
+                        strings.backup_error,
+                        self.lang.describe_error(&error)
+                    )
                 }
             });
             return;
@@ -384,9 +388,13 @@ impl BackupApp {
                 Dialog::Info(strings.restore_success.to_string())
             }
             Outcome::Cancelled => Dialog::Info(strings.cancelled.to_string()),
-            Outcome::Error(message) => {
-                log::error!("{}: {message}", self.error_text(kind));
-                Dialog::Error(format!("{}\n\n{message}", self.error_text(kind)))
+            Outcome::Error(error) => {
+                log::error!("{kind:?} failed: {error}");
+                Dialog::Error(format!(
+                    "{}\n\n{}",
+                    self.error_text(kind),
+                    self.lang.describe_error(&error)
+                ))
             }
         });
     }
@@ -436,7 +444,7 @@ impl BackupApp {
                 })
                 .collect::<Result<Vec<_>, crate::core::OpError>>()?;
 
-            log::info!("Yedek {pairs:?}");
+            log::info!("Back up {pairs:?}");
             ops::copy_saves(&pairs, sink)
         });
     }
@@ -492,7 +500,7 @@ impl BackupApp {
                 *guard = Some(zip_path.clone());
             }
 
-            log::info!("Dışa aktar {sources:?} -> {}", zip_path.display());
+            log::info!("Export {sources:?} -> {}", zip_path.display());
             ops::export_saves(&sources, &zip_path, ops::DEFAULT_COMPRESSION_LEVEL, sink)
         });
     }
@@ -518,9 +526,11 @@ impl BackupApp {
         // rejected before a single byte is written.
         match ops::archive_conflicts(&zip_path, &target) {
             Err(error) => {
+                log::error!("Import check failed: {error}");
                 self.dialog = Some(Dialog::Error(format!(
-                    "{}\n\n{error}",
-                    strings.import_error
+                    "{}\n\n{}",
+                    strings.import_error,
+                    self.lang.describe_error(&error)
                 )));
                 return;
             }
@@ -535,7 +545,7 @@ impl BackupApp {
             Ok(_) => {}
         }
 
-        log::info!("İçe aktar {} -> {}", zip_path.display(), target.display());
+        log::info!("Import {} -> {}", zip_path.display(), target.display());
         self.start(ctx, TaskKind::Import, true, move |sink| {
             ops::import_save(&zip_path, &target, ops::MAX_EXTRACT_BYTES, sink)
         });
@@ -570,7 +580,7 @@ impl BackupApp {
         self.lang = lang;
         self.config.language = lang.code().to_string();
         if let Err(error) = self.config.save(&self.config_path) {
-            log::warn!("Dil ayarı kaydedilemedi: {error}");
+            log::warn!("Could not save the language setting: {error}");
         }
         // Only the missing-folder notice is rebuilt in the new language. The
         // same line also carries the result of an automatic backup, and that
@@ -935,7 +945,7 @@ impl BackupApp {
             let destination = ops::unique_path(PathBuf::from(name), PathKind::Dir)?;
 
             log::info!(
-                "Otomatik yedek {} -> {}",
+                "Automatic backup {} -> {}",
                 source.display(),
                 destination.display()
             );
@@ -947,7 +957,7 @@ impl BackupApp {
             if let Some(keep) = keep {
                 let removed = ops::prune_backups(&map_dir, &save, keep)?;
                 if removed > 0 {
-                    log::info!("{removed} eski yedek budandı");
+                    log::info!("Pruned {removed} old backups");
                 }
             }
             Ok(())
@@ -957,7 +967,7 @@ impl BackupApp {
     fn run(&mut self, ctx: &Context, action: PendingAction) {
         match action {
             PendingAction::Delete(sources) => {
-                log::info!("Sil {sources:?}");
+                log::info!("Delete {sources:?}");
                 // Not cancellable: a delete interrupted midway leaves a
                 // partially deleted save.
                 self.start(ctx, TaskKind::Delete, false, move |sink| {
@@ -965,7 +975,7 @@ impl BackupApp {
                 });
             }
             PendingAction::DeleteBackup(source) => {
-                log::info!("Yedek sil {}", source.display());
+                log::info!("Delete backup {}", source.display());
                 self.start(ctx, TaskKind::Delete, false, move |sink| {
                     ops::delete_save(&source, sink)
                 });
@@ -981,7 +991,7 @@ impl BackupApp {
                     let safety = ops::unique_path(PathBuf::from(safety_name), PathKind::Dir)?;
 
                     log::info!(
-                        "Geri yükle {} -> {} (önceki hâl {})",
+                        "Restore {} -> {} (previous state {})",
                         backup.display(),
                         save.display(),
                         safety.display()
@@ -1341,8 +1351,8 @@ mod tests {
         app.next_auto_backup = Some(an_instant_a_second_ago());
         app.poll_auto_backup(&ctx);
 
-        assert!(app.task.is_some(), "otomatik yedek başlamadı");
-        assert!(app.task_is_automatic, "otomatik olarak işaretlenmedi");
+        assert!(app.task.is_some(), "the automatic backup did not start");
+        assert!(app.task_is_automatic, "the task is not marked as automatic");
     }
 
     #[test]
@@ -1365,7 +1375,7 @@ mod tests {
 
         assert!(
             !app.task_is_automatic,
-            "süren işin üstüne otomatik yedek bindi"
+            "an automatic backup started on top of a running task"
         );
         // Should still be written for the next round though.
         assert!(app.next_auto_backup.unwrap() > std::time::Instant::now());
@@ -1378,7 +1388,7 @@ mod tests {
         app.next_auto_backup = Some(an_instant_a_second_ago());
         app.poll_auto_backup(&ctx);
 
-        assert!(app.task.is_none(), "seçim yokken yedek alındı");
+        assert!(app.task.is_none(), "a backup was taken without a selection");
     }
 
     #[test]

@@ -106,7 +106,7 @@ impl ProgressSink for Explode {
     fn tick(&self, _done: u64, _total: u64) -> Result<(), OpError> {
         Err(OpError::Io {
             path: PathBuf::from("/dev/full"),
-            source: std::io::Error::other("disk dolu"),
+            source: std::io::Error::other("disk full"),
         })
     }
 }
@@ -141,7 +141,7 @@ fn forge_declared_size(path: &Path, value: u32) {
     let start = bytes
         .windows(4)
         .position(|window| window == [0x50, 0x4b, 0x01, 0x02])
-        .expect("merkezi dizin girdisi bulunmalı");
+        .expect("there must be a central directory entry");
     // APPNOTE 4.3.12: byte 24 from the start of the entry, uncompressed size (u32, LE).
     bytes[start + 24..start + 28].copy_from_slice(&value.to_le_bytes());
     fs::write(path, bytes).unwrap();
@@ -380,7 +380,7 @@ fn every_operation_survives_a_path_longer_than_windows_max_path() {
     let full = source.join(&deep).join("r.0.7rg");
     assert!(
         full.to_string_lossy().len() > 260,
-        "test yolu yeterince uzun değil: {}",
+        "the test path is not long enough: {}",
         full.to_string_lossy().len()
     );
 
@@ -415,7 +415,7 @@ fn round_trip_is_identical_at_every_compression_level() {
         assert_eq!(
             snapshot(&source),
             snapshot(&target.join("SaveA")),
-            "seviye {level}"
+            "level {level}"
         );
     }
 }
@@ -436,7 +436,7 @@ fn exported_entries_use_forward_slashes() {
     assert!(names.iter().all(|name| !name.contains('\\')), "{names:?}");
     assert!(
         names.iter().any(|name| name == "SaveA/Region/r.0.7rg"),
-        "arşiv kökünde save adı yok: {names:?}"
+        "the save name is missing at the archive root: {names:?}"
     );
 }
 
@@ -478,7 +478,7 @@ fn cancelled_export_removes_the_partial_archive() {
     assert!(matches!(error, OpError::Cancelled));
     assert!(
         !zip_path.exists(),
-        "yarım arşiv kullanılabilir bir yedek değil"
+        "a partial archive is not a usable backup"
     );
 }
 
@@ -547,8 +547,8 @@ fn multi_save_progress_counts_saves_not_files() {
     let seen = sink.seen.borrow();
     assert!(!seen.is_empty());
     for (done, total) in seen.iter() {
-        assert_eq!(*total, 2, "toplam save sayısı olmalı");
-        assert!(*done <= 2, "ilerleme toplamı aşıyor: {done}");
+        assert_eq!(*total, 2, "must be the total number of saves");
+        assert!(*done <= 2, "progress exceeds the total: {done}");
     }
 }
 
@@ -588,7 +588,7 @@ fn several_saves_export_into_one_multi_root_archive() {
         assert_eq!(
             snapshot(&sources[index]),
             snapshot(&target.join(name)),
-            "{name} arşivden aynı çıkmadı"
+            "{name} did not come out of the archive unchanged"
         );
     }
 }
@@ -603,7 +603,7 @@ fn a_multi_root_archive_reports_every_conflicting_name() {
     let zip_path = dir.path().join("both.zip");
     ops::export_saves(&sources, &zip_path, DEFAULT_COMPRESSION_LEVEL, &NoopSink).unwrap();
 
-    // Hedefte ikisi de var.
+    // Both exist in the target.
     let target = dir.path().join("target");
     default_save(&target, "SaveA");
     default_save(&target, "SaveB");
@@ -614,7 +614,7 @@ fn a_multi_root_archive_reports_every_conflicting_name() {
     );
 }
 
-// ------------------------------------------------------------------ budama
+// ------------------------------------------------------------------ pruning
 
 /// Sets up backups for `save` with the given timestamps.
 fn seed_backups(map_dir: &Path, save: &str, stamps: &[&str]) {
@@ -650,7 +650,7 @@ fn pruning_keeps_the_newest_backups() {
         .collect();
     assert!(left.contains(&"SaveA_backup_2026.08.16-10.00.00".to_string()));
     assert!(left.contains(&"SaveA_backup_2026.08.15-10.00.00".to_string()));
-    assert_eq!(left.len(), 2, "eskiler silinmedi: {left:?}");
+    assert_eq!(left.len(), 2, "old backups were not deleted: {left:?}");
 }
 
 #[test]
@@ -666,10 +666,13 @@ fn pruning_leaves_other_saves_and_real_saves_alone() {
 
     ops::prune_backups(dir.path(), "SaveA", 1).unwrap();
 
-    assert!(dir.path().join("SaveA").is_dir(), "gerçek save silindi");
+    assert!(
+        dir.path().join("SaveA").is_dir(),
+        "the real save was deleted"
+    );
     assert!(
         dir.path().join("SaveB_backup_2026.08.10-10.00.00").is_dir(),
-        "başka save'in yedeği silindi"
+        "another save's backup was deleted"
     );
 }
 
@@ -686,7 +689,7 @@ fn pruning_does_nothing_when_there_is_room() {
 #[test]
 fn a_backup_name_round_trips_through_the_parser() {
     let name = format!("SaveA{}{}", ops::BACKUP_MARKER, ops::timestamp_suffix());
-    let parsed = ops::parse_backup_name(&name).expect("kendi ürettiğimiz ad çözülmeli");
+    let parsed = ops::parse_backup_name(&name).expect("a name we generate must parse");
     assert_eq!(parsed.save, "SaveA");
     assert_eq!(parsed.counter, None);
 }
@@ -712,7 +715,7 @@ fn a_save_that_merely_contains_the_marker_is_not_a_backup() {
     ] {
         assert!(
             ops::parse_backup_name(name).is_none(),
-            "{name:?} yedek sayılmamalıydı"
+            "{name:?} must not count as a backup"
         );
     }
 }
@@ -729,25 +732,25 @@ fn the_marker_is_matched_from_the_end() {
 #[test]
 fn restore_replaces_the_save_and_keeps_the_old_one_as_a_backup() {
     let dir = temp();
-    let save = build_save(dir.path(), "SaveA", &[("player.ttp", b"yeni")]);
-    let backup = build_save(dir.path(), "SaveA_backup_old", &[("player.ttp", b"eski")]);
+    let save = build_save(dir.path(), "SaveA", &[("player.ttp", b"new")]);
+    let backup = build_save(dir.path(), "SaveA_backup_old", &[("player.ttp", b"old")]);
     let safety = dir.path().join("SaveA_backup_2026.08.16-14.30.00");
 
     ops::restore_save(&backup, &save, &safety, &NoopSink).unwrap();
 
     // The save now carries the backup's content.
-    assert_eq!(fs::read(save.join("player.ttp")).unwrap(), b"eski");
+    assert_eq!(fs::read(save.join("player.ttp")).unwrap(), b"old");
     // The state from before the operation isn't lost, it stands as a backup.
-    assert_eq!(fs::read(safety.join("player.ttp")).unwrap(), b"yeni");
+    assert_eq!(fs::read(safety.join("player.ttp")).unwrap(), b"new");
     // The source backup was left as it was.
-    assert_eq!(fs::read(backup.join("player.ttp")).unwrap(), b"eski");
+    assert_eq!(fs::read(backup.join("player.ttp")).unwrap(), b"old");
 }
 
 #[test]
 fn a_failed_restore_puts_the_original_save_back() {
     // If the copy is interrupted midway, the user must not end up without a save.
     let dir = temp();
-    let save = build_save(dir.path(), "SaveA", &[("player.ttp", b"yeni")]);
+    let save = build_save(dir.path(), "SaveA", &[("player.ttp", b"new")]);
     let backup = build_save(
         dir.path(),
         "SaveA_backup_old",
@@ -760,10 +763,10 @@ fn a_failed_restore_puts_the_original_save_back() {
 
     assert_eq!(
         fs::read(save.join("player.ttp")).unwrap(),
-        b"yeni",
-        "eski save yerine konmadı"
+        b"new",
+        "the old save was not put back"
     );
-    assert!(!safety.exists(), "güvenlik adı geride kaldı");
+    assert!(!safety.exists(), "the safety name was left behind");
 }
 
 // ------------------------------------------------------------- import guards
@@ -878,7 +881,7 @@ fn import_stops_an_archive_that_writes_more_than_it_declared() {
     assert_eq!(
         fs::read_dir(&target).unwrap().count(),
         0,
-        "sınır aşılınca yazılanlar geri alınmalı"
+        "what was written must be rolled back once the limit is exceeded"
     );
 }
 
@@ -892,16 +895,16 @@ fn import_refuses_to_overwrite_an_existing_entry_on_its_own() {
     let target = dir.path().join("maps");
     let existing = target.join("SaveA").join("onceki.txt");
     fs::create_dir_all(existing.parent().unwrap()).unwrap();
-    fs::write(&existing, b"dokunma").unwrap();
+    fs::write(&existing, b"keep").unwrap();
 
     let error =
         ops::import_save(&zip_path, &target, ops::MAX_EXTRACT_BYTES, &NoopSink).unwrap_err();
 
     match error {
         OpError::Conflicts(names) => assert_eq!(names, vec!["SaveA".to_string()]),
-        other => panic!("beklenen Conflicts, gelen: {other:?}"),
+        other => panic!("expected Conflicts, got: {other:?}"),
     }
-    assert_eq!(fs::read(&existing).unwrap(), b"dokunma");
+    assert_eq!(fs::read(&existing).unwrap(), b"keep");
 }
 
 #[test]
@@ -1029,7 +1032,7 @@ fn cancelled_import_rolls_back_what_it_created() {
     .unwrap_err();
 
     assert!(matches!(error, OpError::Cancelled));
-    assert!(!target.join("SaveA").exists(), "geri alma çalışmadı");
+    assert!(!target.join("SaveA").exists(), "the rollback did not run");
     assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
 }
 

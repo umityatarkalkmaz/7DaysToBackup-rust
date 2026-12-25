@@ -10,6 +10,9 @@
 
 use std::fmt::Display;
 
+use crate::core::OpError;
+use crate::core::error::as_gb;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Lang {
     #[default]
@@ -52,6 +55,37 @@ impl Lang {
         match self {
             Lang::Tr => &TR,
             Lang::En => &EN,
+        }
+    }
+
+    /// The text shown to the user for `error`.
+    ///
+    /// `OpError`'s own `Display` is the English log message; it never reaches
+    /// the window. An I/O error is the exception: it is shown as the path plus
+    /// the operating system's own explanation, which is the useful part.
+    #[must_use]
+    pub fn describe_error(self, error: &OpError) -> String {
+        let strings = self.strings();
+        match error {
+            OpError::Cancelled => strings.cancelled.to_string(),
+            OpError::Io { path, source } => format!("{}: {source}", path.display()),
+            OpError::Zip(_) => strings.error_zip.to_string(),
+            OpError::EmptyArchive => strings.error_empty_archive.to_string(),
+            OpError::TooLarge { actual, limit } => fill1(
+                &fill1(strings.error_too_large, as_gb(*actual)),
+                as_gb(*limit),
+            ),
+            OpError::ExtractionExceededLimit { limit } => {
+                fill1(strings.error_limit_exceeded, as_gb(*limit))
+            }
+            OpError::Conflicts(names) => {
+                format!("{}\n\n{}", strings.import_exists, names.join("\n"))
+            }
+            OpError::UnsafePath(name) => fill1(strings.error_unsafe_path, format!("{name:?}")),
+            OpError::NoUniqueName { path } => fill1(strings.error_no_unique_name, path.display()),
+            OpError::WorkerPanicked(_) | OpError::WorkerDied => {
+                strings.error_unexpected.to_string()
+            }
         }
     }
 }
@@ -126,6 +160,13 @@ pub struct Strings {
     pub cancelled: &'static str,
     pub confirm_yes: &'static str,
     pub confirm_no: &'static str,
+    pub error_zip: &'static str,
+    pub error_empty_archive: &'static str,
+    pub error_too_large: &'static str,
+    pub error_limit_exceeded: &'static str,
+    pub error_unsafe_path: &'static str,
+    pub error_no_unique_name: &'static str,
+    pub error_unexpected: &'static str,
 }
 
 pub static TR: Strings = Strings {
@@ -188,6 +229,13 @@ pub static TR: Strings = Strings {
     cancelled: "İşlem iptal edildi.",
     confirm_yes: "Evet",
     confirm_no: "Hayır",
+    error_zip: "Arşiv okunamadı: dosya bozuk olabilir ya da deflate dışında bir yöntemle sıkıştırılmış. Ayrıntılar günlük dosyasında.",
+    error_empty_archive: "Arşiv boş.",
+    error_too_large: "Arşiv {} GB'a açılıyor, {} GB sınırının üzerinde.",
+    error_limit_exceeded: "Arşiv bildirdiğinden büyük: {} GB sınırı çıkarma sırasında aşıldı.",
+    error_unsafe_path: "Arşivde güvenli olmayan bir yol var: {}",
+    error_no_unique_name: "{} için boş bir isim bulunamadı.",
+    error_unexpected: "İşlem beklenmedik şekilde sonlandı. Ayrıntılar günlük dosyasında.",
 };
 
 pub static EN: Strings = Strings {
@@ -250,6 +298,13 @@ pub static EN: Strings = Strings {
     cancelled: "Operation cancelled.",
     confirm_yes: "Yes",
     confirm_no: "No",
+    error_zip: "The archive could not be read: the file may be damaged or compressed with a method other than deflate. See the log file for details.",
+    error_empty_archive: "The archive is empty.",
+    error_too_large: "The archive extracts to {} GB, over the {} GB limit.",
+    error_limit_exceeded: "The archive is larger than it declares: the {} GB limit was exceeded during extraction.",
+    error_unsafe_path: "The archive contains an unsafe path: {}",
+    error_no_unique_name: "No free name found for {}.",
+    error_unexpected: "The operation ended unexpectedly. See the log file for details.",
 };
 
 /// Puts `value` in place of the first `{}` in the template — the equivalent of
@@ -335,6 +390,13 @@ impl Strings {
             ("cancelled", self.cancelled),
             ("confirm_yes", self.confirm_yes),
             ("confirm_no", self.confirm_no),
+            ("error_zip", self.error_zip),
+            ("error_empty_archive", self.error_empty_archive),
+            ("error_too_large", self.error_too_large),
+            ("error_limit_exceeded", self.error_limit_exceeded),
+            ("error_unsafe_path", self.error_unsafe_path),
+            ("error_no_unique_name", self.error_no_unique_name),
+            ("error_unexpected", self.error_unexpected),
         ]
     }
 }
@@ -347,7 +409,7 @@ mod tests {
     fn no_string_is_empty() {
         for lang in Lang::ALL {
             for (name, value) in lang.strings().fields() {
-                assert!(!value.trim().is_empty(), "{}.{name} boş", lang.code());
+                assert!(!value.trim().is_empty(), "{}.{name} is empty", lang.code());
             }
         }
     }
@@ -360,8 +422,38 @@ mod tests {
             assert_eq!(
                 turkish.matches("{}").count(),
                 english.matches("{}").count(),
-                "'{name}' alanında yer tutucu sayısı tutmuyor"
+                "placeholder count differs in '{name}'"
             );
+        }
+    }
+
+    #[test]
+    fn errors_are_described_in_the_chosen_language() {
+        // The core's messages used to be Turkish and went to the window as
+        // they were, so the English interface showed Turkish errors.
+        assert_eq!(
+            Lang::En.describe_error(&OpError::EmptyArchive),
+            EN.error_empty_archive
+        );
+        assert_eq!(
+            Lang::Tr.describe_error(&OpError::EmptyArchive),
+            TR.error_empty_archive
+        );
+        let too_large = OpError::TooLarge {
+            actual: 25 * 1024_u64.pow(3),
+            limit: 20 * 1024_u64.pow(3),
+        };
+        assert_eq!(
+            Lang::Tr.describe_error(&too_large),
+            "Arşiv 25.0 GB'a açılıyor, 20.0 GB sınırının üzerinde."
+        );
+    }
+
+    #[test]
+    fn a_crash_is_described_without_its_internal_message() {
+        let error = OpError::WorkerPanicked("index out of bounds".to_string());
+        for lang in Lang::ALL {
+            assert!(!lang.describe_error(&error).contains("index out of bounds"));
         }
     }
 
