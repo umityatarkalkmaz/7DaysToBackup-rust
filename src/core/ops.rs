@@ -746,40 +746,51 @@ fn conflicts_in<R: io::Read + io::Seek>(
     target_dir: &Path,
 ) -> Vec<String> {
     let mut top_level = std::collections::BTreeSet::new();
-    // A name that does not decode is skipped here: `enclosed_name()` returns
-    // `None` for it, so `import_save` rejects the archive as `UnsafePath`
-    // before it can overwrite anything.
+    // A name that does not decode or is not a plain relative path is skipped
+    // here: `import_save` rejects the archive as `UnsafePath` before it can
+    // overwrite anything, and reporting it as a "conflict" would hide the
+    // real reason.
     for name in archive.file_names().filter_map(Result::ok) {
-        if name.trim().is_empty() {
-            continue;
-        }
-        if let Some(first) = name.replace('\\', "/").split('/').next()
-            && !first.is_empty()
-            && is_plain_component(first)
-        {
+        if let Some(first) = top_level_name(&name) {
             top_level.insert(first.to_string());
         }
     }
 
     top_level
         .into_iter()
-        .filter(|name| target_dir.join(name).exists())
+        .filter(|name| entry_exists(&target_dir.join(name)))
         .collect()
 }
 
-/// Whether a component is an ordinary name — not `..`, `.`, a root, or a
-/// drive letter.
+/// Whether an archive entry name is a plain relative path.
 ///
-/// The conflict scan must filter these out. Since `target_dir.join("..")`
-/// **always** exists for an entry starting with `..`, every archive trying
-/// to escape the target would turn into a misleading "conflict" error. An
-/// escape attempt is a security error, not a conflict; `enclosed_name()`
-/// inside `import_save` rejects it under its own name.
-fn is_plain_component(component: &str) -> bool {
-    matches!(
-        Path::new(component).components().next(),
-        Some(std::path::Component::Normal(_))
-    )
+/// The `enclosed_name()` of the `zip` crate is not enough on its own: it
+/// normalizes where we want to refuse. It drops a leading `/` or drive letter
+/// and turns `x/../SaveA/f` into `SaveA/f`, so an entry could land in a folder
+/// its raw name does not mention.
+fn is_plain_relative(name: &str) -> bool {
+    let has_drive = matches!(name.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    !has_drive
+        && !name.starts_with(['/', '\\'])
+        && !name.split(['/', '\\']).any(|component| component == "..")
+}
+
+/// The folder (or loose file) an entry lands in directly below the target.
+///
+/// `.` components are skipped because extraction skips them too: `bsdtar`
+/// writes `./SaveA/...`, and comparing the raw first component would look for
+/// a save named `.`.
+fn top_level_name(name: &str) -> Option<&str> {
+    if !is_plain_relative(name) {
+        return None;
+    }
+    name.split(['/', '\\'])
+        .find(|component| !component.is_empty() && *component != ".")
+}
+
+/// Whether anything sits at `path`, including a dangling symlink.
+fn entry_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
 }
 
 /// The top-level names in the archive that already exist inside `target_dir`.
@@ -801,17 +812,10 @@ pub fn archive_conflicts(zip_path: &Path, target_dir: &Path) -> Result<Vec<Strin
 /// A guard that rolls back the newly created top-level entries if the
 /// operation is interrupted midway.
 ///
-/// This is **safe**, because [`import_save`] runs the conflict check on the
-/// archive handle it opens itself, before extraction begins: it's guaranteed
-/// that no top-level name in the target clashes, so everything we delete is
-/// something this operation itself produced.
-///
-/// The check is deliberately inside `import_save`. Previously it relied on
-/// the caller having already called [`archive_conflicts`]; a caller that
-/// skipped the check would, on an error, cause this guard to delete the
-/// user's **existing** saves. The precondition is now enforced by structure,
-/// not by a comment — the same rationale as [`ProgressSink`] merging
-/// progress with cancellation.
+/// Everything it deletes was created by this operation: a top-level name is
+/// recorded only through [`RollbackGuard::claim`], which refuses a name that
+/// already exists. The user's own saves can therefore never end up in `roots`,
+/// whatever the up-front conflict check concluded from the entry names.
 struct RollbackGuard {
     target_dir: PathBuf,
     roots: std::collections::BTreeSet<String>,
@@ -827,11 +831,22 @@ impl RollbackGuard {
         }
     }
 
-    fn record(&mut self, relative: &Path) {
-        if let Some(first) = relative.components().next() {
-            self.roots
-                .insert(first.as_os_str().to_string_lossy().into_owned());
+    /// Takes ownership of the top-level name `relative` lands in.
+    ///
+    /// Fails if that name exists and was not created by this operation.
+    fn claim(&mut self, relative: &Path) -> Result<(), OpError> {
+        let Some(first) = relative.components().next() else {
+            return Ok(());
+        };
+        let name = first.as_os_str().to_string_lossy().into_owned();
+        if self.roots.contains(&name) {
+            return Ok(());
         }
+        if entry_exists(&self.target_dir.join(&name)) {
+            return Err(OpError::Conflicts(vec![name]));
+        }
+        self.roots.insert(name);
+        Ok(())
     }
 
     fn disarm(mut self) {
@@ -885,11 +900,9 @@ pub fn import_save(
 
     // The conflict check runs on **this function's own** handle. The UI
     // also checks up front separately (so it can show an error before the
-    // progress window even opens), but `RollbackGuard`'s safety no longer
-    // depends on that call having been made. Side benefit: the archive file
-    // can't be swapped out between the check and extraction — the handle
-    // stays open in between, whereas the file could be replaced between two
-    // separate opens.
+    // progress window even opens), but the archive file could be replaced
+    // between two separate opens. It exists to report every clashing name at
+    // once; what keeps existing saves safe is `RollbackGuard::claim` below.
     let conflicts = conflicts_in(&archive, target_dir);
     if !conflicts.is_empty() {
         return Err(OpError::Conflicts(conflicts));
@@ -925,10 +938,11 @@ pub fn import_save(
         sink.tick(index as u64 + 1, total)?;
 
         let mut entry = archive.by_index(index)?;
-        let relative = entry.enclosed_name().ok_or_else(|| {
+        let is_plain = entry.name().is_ok_and(|name| is_plain_relative(&name));
+        let relative = entry.enclosed_name().filter(|_| is_plain).ok_or_else(|| {
             OpError::UnsafePath(String::from_utf8_lossy(entry.name_raw()).into_owned())
         })?;
-        guard.record(&relative);
+        guard.claim(&relative)?;
 
         let output = target_dir.join(&relative);
         if entry.is_dir() {

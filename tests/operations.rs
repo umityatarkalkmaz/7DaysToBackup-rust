@@ -934,6 +934,82 @@ fn import_rejects_an_archive_that_escapes_the_target() {
 }
 
 #[test]
+fn import_never_touches_an_existing_save_behind_a_disguised_name() {
+    // The conflict check used to compare the raw first component, while the
+    // extraction used the normalized path. `./SaveA/...` (what bsdtar writes),
+    // `/SaveA/...` and `x/../SaveA/...` therefore passed the check, overwrote
+    // the existing save, and a cancelled import then deleted it as a whole.
+    for entry in [
+        "./SaveA/player.ttp",
+        ".\\SaveA\\player.ttp",
+        "/SaveA/player.ttp",
+        "x/../SaveA/player.ttp",
+        "C:/SaveA/player.ttp",
+    ] {
+        let dir = temp();
+        let zip_path = make_zip(&dir.path().join("in.zip"), &[entry, "SaveNew/a.txt"]);
+        let target = dir.path().join("maps");
+        let save = default_save(&target, "SaveA");
+        let before = snapshot(&save);
+
+        // Cancelled after the first entry: the rollback runs too.
+        for limit in [1, u64::MAX] {
+            let outcome = ops::import_save(
+                &zip_path,
+                &target,
+                ops::MAX_EXTRACT_BYTES,
+                &CancelAfter::new(limit),
+            );
+            assert!(outcome.is_err(), "{entry:?} was accepted");
+            assert!(save.is_dir(), "{entry:?} deleted the existing save");
+            assert_eq!(snapshot(&save), before, "{entry:?} changed the save");
+        }
+    }
+}
+
+#[test]
+fn conflicts_detects_a_save_behind_a_leading_dot_component() {
+    let dir = temp();
+    let zip_path = make_zip(&dir.path().join("dot.zip"), &["./SaveA/player.ttp"]);
+    let target = dir.path().join("maps");
+    default_save(&target, "SaveA");
+
+    assert_eq!(
+        ops::archive_conflicts(&zip_path, &target).unwrap(),
+        vec!["SaveA".to_string()]
+    );
+}
+
+#[test]
+fn import_accepts_a_leading_dot_component_when_nothing_clashes() {
+    let dir = temp();
+    let zip_path = make_zip(&dir.path().join("dot.zip"), &["./SaveA/file.txt"]);
+    let target = dir.path().join("maps");
+    fs::create_dir_all(&target).unwrap();
+
+    ops::import_save(&zip_path, &target, ops::MAX_EXTRACT_BYTES, &NoopSink).unwrap();
+    assert!(target.join("SaveA").join("file.txt").is_file());
+}
+
+#[test]
+fn import_rejects_every_entry_that_is_not_a_plain_relative_path() {
+    for entry in ["/SaveA/f.txt", "x/../SaveA/f.txt", "C:/SaveA/f.txt"] {
+        let dir = temp();
+        let zip_path = make_zip(&dir.path().join("in.zip"), &[entry]);
+        let target = dir.path().join("maps");
+        fs::create_dir_all(&target).unwrap();
+
+        let error =
+            ops::import_save(&zip_path, &target, ops::MAX_EXTRACT_BYTES, &NoopSink).unwrap_err();
+        assert!(
+            matches!(error, OpError::UnsafePath(_)),
+            "{entry:?}: {error}"
+        );
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0, "{entry:?}");
+    }
+}
+
+#[test]
 fn cancelled_import_rolls_back_what_it_created() {
     // Python used to leave half-extracted files behind. The rollback is
     // safe because import only starts after archive_conflicts returns clean.
