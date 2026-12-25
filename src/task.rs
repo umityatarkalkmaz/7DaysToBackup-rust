@@ -14,6 +14,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// The shortest interval between two progress notifications.
@@ -89,6 +90,8 @@ impl ProgressSink for ChannelSink {
 /// A window onto a running operation.
 pub struct TaskHandle {
     receiver: Receiver<TaskEvent>,
+    /// `None` only in tests that build a handle without a thread.
+    worker: Option<JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
     kind: TaskKind,
     cancellable: bool,
@@ -114,6 +117,20 @@ impl TaskHandle {
     pub fn cancel(&self) {
         if self.cancellable {
             self.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Asks the operation to stop and **waits** until its thread has ended.
+    ///
+    /// For application exit. When the process ends, threads are killed where
+    /// they stand: no destructor runs, and the guards that remove a half-made
+    /// copy or put the old save back never fire. An operation that can't be
+    /// cancelled (delete) is waited for until it is finished.
+    pub fn stop_and_wait(mut self) {
+        self.cancel();
+        if let Some(worker) = self.worker.take() {
+            // A panic was already caught and reported inside the thread.
+            let _ = worker.join();
         }
     }
 
@@ -194,7 +211,7 @@ where
 
     let worker_cancel = Arc::clone(&cancel);
     let worker_wake = Arc::clone(wake);
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         let sink = ChannelSink {
             sender: sender.clone(),
             cancel: worker_cancel,
@@ -218,6 +235,7 @@ where
 
     TaskHandle {
         receiver,
+        worker: Some(worker),
         cancel,
         kind,
         cancellable,
@@ -324,6 +342,40 @@ mod tests {
     }
 
     #[test]
+    fn stopping_a_task_waits_for_its_cleanup() {
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&cleaned);
+        let handle = spawn(TaskKind::Backup, true, &silent(), move |sink| {
+            while sink.tick(0, 1).is_ok() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            observed.store(true, Ordering::Relaxed);
+            Err(OpError::Cancelled)
+        });
+
+        handle.stop_and_wait();
+
+        assert!(cleaned.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn stopping_a_non_cancellable_task_lets_it_finish() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&finished);
+        let handle = spawn(TaskKind::Delete, false, &silent(), move |sink| {
+            std::thread::sleep(Duration::from_millis(50));
+            sink.tick(1, 1)?;
+            observed.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+
+        handle.stop_and_wait();
+
+        assert!(finished.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn a_panicking_task_surfaces_as_an_error_rather_than_hanging() {
         let mut handle = spawn(TaskKind::Backup, true, &silent(), |_sink| {
             panic!("çekirdekte bir hata");
@@ -346,6 +398,7 @@ mod tests {
 
         let mut handle = TaskHandle {
             receiver,
+            worker: None,
             cancel: Arc::new(AtomicBool::new(false)),
             kind: TaskKind::Import,
             cancellable: true,
