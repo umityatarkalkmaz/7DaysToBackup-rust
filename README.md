@@ -13,7 +13,7 @@ makinede hiçbir çalışma zamanı gerektirmeyen tek bir çalıştırılabilir 
 - Onay isteyen silme
 - Yedek geçmişi ve geri yükleme
 - Çoklu save seçimi (Ctrl ile ekle, Shift ile aralık)
-- Otomatik yedekleme (zamanlayıcı ve eski yedekleri budama)
+- Otomatik yedekleme (zamanlayıcı ve eski otomatik yedekleri budama)
 - Zip'e dışa aktarma (masaüstüne)
 - Zip'ten içe aktarma, çakışma ve boyut denetimiyle
 - İlerleme göstergesi ve iptal
@@ -117,7 +117,13 @@ Ayrıntılı günlük için `SEVENDAYS_DEBUG=1` ile çalıştırın.
   dönüştürülür. Yanlış yedeği seçmek veri kaybettirmez.
 - **Otomatik yedekleme araya girmez.** Elle başlattığınız bir işlem sürerken tur
   atlanır ve sonuç pencere açmadan durum satırına yazılır — oyun oynarken
-  önünüze pencere çıkmaz. Geçmiş, belirlediğiniz sayıya budanır.
+  önünüze pencere çıkmaz.
+- **Temizlik yalnızca otomatik yedekleri siler.** Otomatik yedeklerin klasör adı
+  `_auto` ile biter ve geçmişte "(otomatik)" diye görünür. Belirlediğiniz sayıyı
+  yalnızca onlar doldurur; elle aldığınız yedekler ve geri yüklemenin kenara
+  ayırdığı kopya siz silene kadar durur. Bu işaret gelmeden önce alınmış otomatik
+  yedekler elle alınanlardan ayırt edilemediği için onlar da silinmez;
+  istemediklerinizi geçmişten kendiniz silin.
 - **Seçim işlem sonrası korunur.** Yedekten sonra aynı save'i yeniden seçmeniz
   gerekmez; silinen bir save seçimden kendiliğinden düşer.
 - **Save listesi yalnızca dizinleri gösterir.** Map klasörüne düşmüş başıboş bir

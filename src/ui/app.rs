@@ -624,7 +624,7 @@ impl BackupApp {
                 let labels: Vec<String> = self
                     .backups
                     .iter()
-                    .map(|(_, parsed)| format_backup(parsed))
+                    .map(|(_, parsed)| format_backup(parsed, strings))
                     .collect();
                 selectable_list(
                     &mut columns[2],
@@ -740,7 +740,7 @@ impl BackupApp {
         let label = self
             .selected_backup
             .and_then(|index| self.backups.get(index))
-            .map(|(_, parsed)| format_backup(parsed))
+            .map(|(_, parsed)| format_backup(parsed, self.strings()))
             .unwrap_or_default();
 
         self.dialog = Some(Dialog::Confirm {
@@ -760,7 +760,7 @@ impl BackupApp {
         let label = self
             .selected_backup
             .and_then(|index| self.backups.get(index))
-            .map(|(_, parsed)| format_backup(parsed))
+            .map(|(_, parsed)| format_backup(parsed, self.strings()))
             .unwrap_or_default();
 
         self.dialog = Some(Dialog::Confirm {
@@ -941,7 +941,7 @@ impl BackupApp {
         self.start(ctx, TaskKind::Backup, true, move |sink| {
             // Compute destination in the worker thread, inside catch_unwind's scope.
             let mut name = source.clone().into_os_string();
-            name.push(format!("{}{}", ops::BACKUP_MARKER, ops::timestamp_suffix()));
+            name.push(ops::automatic_backup_suffix());
             let destination = ops::unique_path(PathBuf::from(name), PathKind::Dir)?;
 
             log::info!(
@@ -955,9 +955,9 @@ impl BackupApp {
             // there's no reason to wait for the UI's turn, and the error path
             // stays in one place.
             if let Some(keep) = keep {
-                let removed = ops::prune_backups(&map_dir, &save, keep)?;
+                let removed = ops::prune_automatic_backups(&map_dir, &save, keep)?;
                 if removed > 0 {
-                    log::info!("Pruned {removed} old backups");
+                    log::info!("Pruned {removed} old automatic backups");
                 }
             }
             Ok(())
@@ -1126,13 +1126,19 @@ fn now_label() -> String {
 ///
 /// The date is shown, not the folder name: `SaveA_backup_2026.08.16-14.30.00`
 /// tells the user nothing, "16.08.2026 14:30:00" does. A second backup within
-/// the same second is distinguished by its counter.
-fn format_backup(parsed: &ops::BackupName) -> String {
+/// the same second is distinguished by its counter. An automatic backup is
+/// labelled, because the app deletes only those by itself.
+fn format_backup(parsed: &ops::BackupName, strings: &Strings) -> String {
     let stamp = parsed.taken_at.format("%d.%m.%Y %H:%M:%S");
-    match parsed.counter {
-        Some(counter) => format!("{stamp} ({counter})"),
-        None => stamp.to_string(),
-    }
+    let counter = parsed
+        .counter
+        .map_or_else(String::new, |counter| format!(" ({counter})"));
+    let tag = if parsed.automatic {
+        format!(" ({})", strings.auto_backup_tag)
+    } else {
+        String::new()
+    };
+    format!("{stamp}{counter}{tag}")
 }
 
 /// Paints an explanation instead of an empty list.
@@ -1356,6 +1362,20 @@ mod tests {
     }
 
     #[test]
+    fn the_history_labels_automatic_backups() {
+        for (name, label) in [
+            ("SaveA_backup_2026.08.16-14.30.00", "16.08.2026 14:30:00"),
+            (
+                "SaveA_backup_2026.08.16-14.30.00_auto_2",
+                "16.08.2026 14:30:00 (2) (automatic)",
+            ),
+        ] {
+            let parsed = ops::parse_backup_name(name).unwrap();
+            assert_eq!(format_backup(&parsed, Lang::En.strings()), label);
+        }
+    }
+
+    #[test]
     fn the_automatic_backup_skips_a_round_while_something_else_runs() {
         // Must never interrupt a task the user started.
         let ctx = Context::default();
@@ -1429,6 +1449,36 @@ mod tests {
 
         // What is on disk at this instant is what the user is left with.
         assert_eq!(map_entries(&dir), vec!["SaveA".to_string()]);
+    }
+
+    #[test]
+    fn the_automatic_backup_cleans_up_after_itself_only() {
+        // A manual backup used to count as one of the "backups to keep", so
+        // the timer deleted it once enough newer ones had piled up.
+        let (mut app, dir) = app_with(|config| {
+            config.auto_backup_minutes = 1;
+            config.auto_backup_keep = 1;
+        });
+        let map = dir.path().join("Navezgane");
+        let manual = "SaveA_backup_2020.01.01-10.00.00";
+        let automatic = "SaveA_backup_2020.01.02-10.00.00_auto";
+        std::fs::create_dir(map.join(manual)).unwrap();
+        std::fs::create_dir(map.join(automatic)).unwrap();
+        app.selected_map = Some(0);
+        app.rescan_saves();
+        app.selected_saves.insert(0);
+
+        app.next_auto_backup = Some(an_instant_a_second_ago());
+        app.poll_auto_backup(&Context::default());
+        while app.task.is_some() {
+            app.poll_task();
+            std::thread::yield_now();
+        }
+
+        let left = map_entries(&dir);
+        assert!(left.iter().any(|name| name == manual), "{left:?}");
+        assert!(!left.iter().any(|name| name == automatic), "{left:?}");
+        assert_eq!(left.len(), 3, "save, manual, new automatic: {left:?}");
     }
 
     #[test]

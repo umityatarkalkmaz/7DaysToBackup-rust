@@ -24,6 +24,11 @@ Releases before this file existed are listed on the
 
 ### Changed
 
+- Automatic cleanup deletes only automatic backups. Manual backups and the copy a restore
+  sets aside used to be deleted too once enough newer backups existed.
+- Automatic backups are marked: their folder name ends in `_auto` and the history shows
+  "(automatic)". Automatic backups taken by earlier versions carry no mark, so they are kept
+  and have to be deleted by hand. Earlier versions list a marked folder as a save.
 - Archives with an absolute path or a `..` component are rejected instead of being
   normalized.
 - Log messages are in English.

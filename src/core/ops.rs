@@ -71,6 +71,19 @@ pub fn timestamp_suffix() -> String {
     chrono::Local::now().format(TIMESTAMP_FORMAT).to_string()
 }
 
+/// What an automatic backup's folder name carries after the timestamp.
+///
+/// It is what allows [`prune_automatic_backups`] to leave everything else
+/// alone. The mark is in the name and not in a file inside the folder, because
+/// a backup has to stay an exact copy of the save.
+const AUTOMATIC_SUFFIX: &str = "_auto";
+
+/// What an automatic backup taken now adds to the save's folder name.
+#[must_use]
+pub fn automatic_backup_suffix() -> String {
+    format!("{BACKUP_MARKER}{}{AUTOMATIC_SUFFIX}", timestamp_suffix())
+}
+
 /// A parsed backup folder name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupName {
@@ -78,12 +91,18 @@ pub struct BackupName {
     pub save: String,
     /// The moment the backup was taken (local time).
     pub taken_at: chrono::NaiveDateTime,
+    /// Whether the name marks it as an automatic backup.
+    ///
+    /// `false` also covers automatic backups from versions that did not mark
+    /// them; those cannot be told apart from manual ones.
+    pub automatic: bool,
     /// The counter [`unique_path`] appends if a second backup was taken in
     /// the same second.
     pub counter: Option<u64>,
 }
 
-/// Parses a folder name of the form `<save>_backup_<timestamp>`.
+/// Parses a folder name of the form `<save>_backup_<timestamp>`, optionally
+/// followed by `_auto` and by a collision counter, in that order.
 ///
 /// Backups sit in the same folder as saves (so the game can see them as
 /// saves, and so backups of old versions don't get orphaned), so the name is
@@ -104,24 +123,27 @@ pub fn parse_backup_name(dir_name: &str) -> Option<BackupName> {
         return None;
     }
 
-    // The no-counter case. Since the timestamp doesn't contain `_`, it's
-    // safe to try this first.
-    if let Ok(taken_at) = NaiveDateTime::parse_from_str(rest, TIMESTAMP_FORMAT) {
-        return Some(BackupName {
-            save: save.to_owned(),
-            taken_at,
-            counter: None,
-        });
-    }
-
-    // The `<stamp>_<counter>` case.
-    let (stamp, tail) = rest.rsplit_once('_')?;
-    let counter = tail.parse::<u64>().ok()?;
+    // The timestamp itself contains no `_`, so the first one ends it.
+    let (stamp, tail) = rest
+        .find('_')
+        .map_or((rest, ""), |index| rest.split_at(index));
     let taken_at = NaiveDateTime::parse_from_str(stamp, TIMESTAMP_FORMAT).ok()?;
+
+    let (automatic, tail) = match tail.strip_prefix(AUTOMATIC_SUFFIX) {
+        Some(after) => (true, after),
+        None => (false, tail),
+    };
+    let counter = if tail.is_empty() {
+        None
+    } else {
+        Some(tail.strip_prefix('_')?.parse::<u64>().ok()?)
+    };
+
     Some(BackupName {
         save: save.to_owned(),
         taken_at,
-        counter: Some(counter),
+        automatic,
+        counter,
     })
 }
 
@@ -576,10 +598,15 @@ pub fn restore_save(
     Ok(())
 }
 
-/// Keeps the newest `keep` backups of a save, deletes the rest.
+/// Keeps the newest `keep` automatic backups of a save, deletes the rest.
 ///
 /// For auto-backup: a scheduler that runs continuously without pruning would
 /// fill up the disk.
+///
+/// **Only backups marked as automatic are deleted or counted.** A manual
+/// backup, the copy a restore sets aside, and any backup from before the mark
+/// existed stay until the user deletes them: a leftover folder costs disk
+/// space, a wrongly deleted one cannot be brought back.
 ///
 /// Returns the number of backups removed. A single backup failing to delete
 /// doesn't fail the operation — pruning is a maintenance task, not the
@@ -588,7 +615,7 @@ pub fn restore_save(
 /// # Errors
 ///
 /// Returns an error if `map_dir` cannot be read.
-pub fn prune_backups(map_dir: &Path, save: &str, keep: usize) -> Result<usize, OpError> {
+pub fn prune_automatic_backups(map_dir: &Path, save: &str, keep: usize) -> Result<usize, OpError> {
     let entries = fs::read_dir(map_dir).map_err(OpError::io(map_dir))?;
 
     let mut found: Vec<(PathBuf, BackupName)> = entries
@@ -597,7 +624,7 @@ pub fn prune_backups(map_dir: &Path, save: &str, keep: usize) -> Result<usize, O
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             let parsed = parse_backup_name(&name)?;
-            (parsed.save == save).then(|| (entry.path(), parsed))
+            (parsed.automatic && parsed.save == save).then(|| (entry.path(), parsed))
         })
         .collect();
 

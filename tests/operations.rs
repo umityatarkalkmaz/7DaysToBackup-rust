@@ -616,41 +616,89 @@ fn a_multi_root_archive_reports_every_conflicting_name() {
 
 // ------------------------------------------------------------------ pruning
 
-/// Sets up backups for `save` with the given timestamps.
-fn seed_backups(map_dir: &Path, save: &str, stamps: &[&str]) {
-    for stamp in stamps {
+/// Sets up backups for `save` with the given name endings.
+fn seed_backups(map_dir: &Path, save: &str, endings: &[&str]) {
+    for ending in endings {
         build_save(
             map_dir,
-            &format!("{save}_backup_{stamp}"),
+            &format!("{save}_backup_{ending}"),
             &[("f.txt", b"x")],
         );
     }
 }
 
+/// The folder names in `map_dir`, sorted.
+fn folder_names(map_dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(map_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
-fn pruning_keeps_the_newest_backups() {
+fn pruning_keeps_the_newest_automatic_backups() {
     let dir = temp();
     seed_backups(
         dir.path(),
         "SaveA",
         &[
-            "2026.08.14-10.00.00",
-            "2026.08.16-10.00.00",
-            "2026.08.15-10.00.00",
-            "2026.08.13-10.00.00",
+            "2026.08.14-10.00.00_auto",
+            "2026.08.16-10.00.00_auto",
+            "2026.08.16-10.00.00_auto_2",
+            "2026.08.13-10.00.00_auto",
         ],
     );
 
-    assert_eq!(ops::prune_backups(dir.path(), "SaveA", 2).unwrap(), 2);
+    assert_eq!(
+        ops::prune_automatic_backups(dir.path(), "SaveA", 2).unwrap(),
+        2
+    );
 
-    let left: Vec<String> = fs::read_dir(dir.path())
-        .unwrap()
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(left.contains(&"SaveA_backup_2026.08.16-10.00.00".to_string()));
-    assert!(left.contains(&"SaveA_backup_2026.08.15-10.00.00".to_string()));
-    assert_eq!(left.len(), 2, "old backups were not deleted: {left:?}");
+    assert_eq!(
+        folder_names(dir.path()),
+        [
+            "SaveA_backup_2026.08.16-10.00.00_auto",
+            "SaveA_backup_2026.08.16-10.00.00_auto_2",
+        ]
+    );
+}
+
+#[test]
+fn pruning_never_deletes_a_backup_that_is_not_marked_automatic() {
+    // Manual backups, the copy a restore sets aside, and everything taken
+    // before automatic backups were marked share the unmarked name. Nothing
+    // tells them apart, so all of them stay, however old they are. They do not
+    // use up the number of automatic backups to keep either.
+    let dir = temp();
+    seed_backups(
+        dir.path(),
+        "SaveA",
+        &[
+            "2026.08.01-10.00.00",
+            "2026.08.01-10.00.00_2",
+            "2026.08.20-10.00.00",
+            "2026.08.14-10.00.00_auto",
+            "2026.08.15-10.00.00_auto",
+        ],
+    );
+
+    assert_eq!(
+        ops::prune_automatic_backups(dir.path(), "SaveA", 1).unwrap(),
+        1
+    );
+
+    assert_eq!(
+        folder_names(dir.path()),
+        [
+            "SaveA_backup_2026.08.01-10.00.00",
+            "SaveA_backup_2026.08.01-10.00.00_2",
+            "SaveA_backup_2026.08.15-10.00.00_auto",
+            "SaveA_backup_2026.08.20-10.00.00",
+        ]
+    );
 }
 
 #[test]
@@ -659,29 +707,32 @@ fn pruning_leaves_other_saves_and_real_saves_alone() {
     seed_backups(
         dir.path(),
         "SaveA",
-        &["2026.08.14-10.00.00", "2026.08.16-10.00.00"],
+        &["2026.08.14-10.00.00_auto", "2026.08.16-10.00.00_auto"],
     );
-    seed_backups(dir.path(), "SaveB", &["2026.08.10-10.00.00"]);
+    seed_backups(dir.path(), "SaveB", &["2026.08.10-10.00.00_auto"]);
     default_save(dir.path(), "SaveA");
 
-    ops::prune_backups(dir.path(), "SaveA", 1).unwrap();
+    ops::prune_automatic_backups(dir.path(), "SaveA", 1).unwrap();
 
-    assert!(
-        dir.path().join("SaveA").is_dir(),
-        "the real save was deleted"
-    );
-    assert!(
-        dir.path().join("SaveB_backup_2026.08.10-10.00.00").is_dir(),
-        "another save's backup was deleted"
+    assert_eq!(
+        folder_names(dir.path()),
+        [
+            "SaveA",
+            "SaveA_backup_2026.08.16-10.00.00_auto",
+            "SaveB_backup_2026.08.10-10.00.00_auto",
+        ]
     );
 }
 
 #[test]
 fn pruning_does_nothing_when_there_is_room() {
     let dir = temp();
-    seed_backups(dir.path(), "SaveA", &["2026.08.16-10.00.00"]);
-    assert_eq!(ops::prune_backups(dir.path(), "SaveA", 5).unwrap(), 0);
-    assert!(dir.path().join("SaveA_backup_2026.08.16-10.00.00").is_dir());
+    seed_backups(dir.path(), "SaveA", &["2026.08.16-10.00.00_auto"]);
+    assert_eq!(
+        ops::prune_automatic_backups(dir.path(), "SaveA", 5).unwrap(),
+        0
+    );
+    assert_eq!(folder_names(dir.path()).len(), 1);
 }
 
 // ------------------------------------------------------------------ backup names
@@ -703,6 +754,22 @@ fn a_backup_name_carries_its_collision_counter() {
 }
 
 #[test]
+fn an_automatic_backup_name_is_told_apart_from_a_manual_one() {
+    for (name, automatic, counter) in [
+        ("SaveA_backup_2026.08.16-14.30.00", false, None),
+        ("SaveA_backup_2026.08.16-14.30.00_2", false, Some(2)),
+        ("SaveA_backup_2026.08.16-14.30.00_auto", true, None),
+        ("SaveA_backup_2026.08.16-14.30.00_auto_2", true, Some(2)),
+        // A save whose own name ends in `_auto`, backed up by hand.
+        ("SaveA_auto_backup_2026.08.16-14.30.00", false, None),
+    ] {
+        let parsed = ops::parse_backup_name(name).expect(name);
+        assert_eq!(parsed.automatic, automatic, "{name}");
+        assert_eq!(parsed.counter, counter, "{name}");
+    }
+}
+
+#[test]
 fn a_save_that_merely_contains_the_marker_is_not_a_backup() {
     // Searching for just `_backup_` would count a save actually named that
     // way as a backup, and the user's save would disappear from the list.
@@ -711,6 +778,9 @@ fn a_save_that_merely_contains_the_marker_is_not_a_backup() {
         "SaveA_backup_",
         "SaveA_backup_2026.13.45-99.99.99",
         "_backup_2026.08.16-14.30.00",
+        "SaveA_backup_auto",
+        "SaveA_backup_2026.08.16-14.30.00_automatic",
+        "SaveA_backup_2026.08.16-14.30.00_2_auto",
         "SaveA",
     ] {
         assert!(

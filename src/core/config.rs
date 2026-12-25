@@ -34,7 +34,7 @@ pub struct Config {
     ///
     /// **Not read raw** — accessed through [`Config::auto_backup_interval`].
     pub auto_backup_minutes: u32,
-    /// Number of backups auto-backup keeps per save. `0` = unlimited.
+    /// Number of automatic backups kept per save. `0` = unlimited.
     ///
     /// **Not read raw** — accessed through [`Config::auto_backup_keep`].
     pub auto_backup_keep: u32,
@@ -91,7 +91,7 @@ impl Config {
         Some(std::time::Duration::from_secs(u64::from(minutes) * 60))
     }
 
-    /// Number of backups to keep per save; `None` if unlimited.
+    /// Number of automatic backups to keep per save; `None` if unlimited.
     #[must_use]
     pub fn auto_backup_keep(&self) -> Option<usize> {
         if self.auto_backup_keep == 0 {
