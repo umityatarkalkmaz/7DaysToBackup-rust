@@ -71,6 +71,19 @@ pub fn timestamp_suffix() -> String {
     chrono::Local::now().format(TIMESTAMP_FORMAT).to_string()
 }
 
+/// What an automatic backup's folder name carries after the timestamp.
+///
+/// It is what allows [`prune_automatic_backups`] to leave everything else
+/// alone. The mark is in the name and not in a file inside the folder, because
+/// a backup has to stay an exact copy of the save.
+const AUTOMATIC_SUFFIX: &str = "_auto";
+
+/// What an automatic backup taken now adds to the save's folder name.
+#[must_use]
+pub fn automatic_backup_suffix() -> String {
+    format!("{BACKUP_MARKER}{}{AUTOMATIC_SUFFIX}", timestamp_suffix())
+}
+
 /// A parsed backup folder name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupName {
@@ -78,12 +91,18 @@ pub struct BackupName {
     pub save: String,
     /// The moment the backup was taken (local time).
     pub taken_at: chrono::NaiveDateTime,
+    /// Whether the name marks it as an automatic backup.
+    ///
+    /// `false` also covers automatic backups from versions that did not mark
+    /// them; those cannot be told apart from manual ones.
+    pub automatic: bool,
     /// The counter [`unique_path`] appends if a second backup was taken in
     /// the same second.
     pub counter: Option<u64>,
 }
 
-/// Parses a folder name of the form `<save>_backup_<timestamp>`.
+/// Parses a folder name of the form `<save>_backup_<timestamp>`, optionally
+/// followed by `_auto` and by a collision counter, in that order.
 ///
 /// Backups sit in the same folder as saves (so the game can see them as
 /// saves, and so backups of old versions don't get orphaned), so the name is
@@ -104,24 +123,27 @@ pub fn parse_backup_name(dir_name: &str) -> Option<BackupName> {
         return None;
     }
 
-    // The no-counter case. Since the timestamp doesn't contain `_`, it's
-    // safe to try this first.
-    if let Ok(taken_at) = NaiveDateTime::parse_from_str(rest, TIMESTAMP_FORMAT) {
-        return Some(BackupName {
-            save: save.to_owned(),
-            taken_at,
-            counter: None,
-        });
-    }
-
-    // The `<stamp>_<counter>` case.
-    let (stamp, tail) = rest.rsplit_once('_')?;
-    let counter = tail.parse::<u64>().ok()?;
+    // The timestamp itself contains no `_`, so the first one ends it.
+    let (stamp, tail) = rest
+        .find('_')
+        .map_or((rest, ""), |index| rest.split_at(index));
     let taken_at = NaiveDateTime::parse_from_str(stamp, TIMESTAMP_FORMAT).ok()?;
+
+    let (automatic, tail) = match tail.strip_prefix(AUTOMATIC_SUFFIX) {
+        Some(after) => (true, after),
+        None => (false, tail),
+    };
+    let counter = if tail.is_empty() {
+        None
+    } else {
+        Some(tail.strip_prefix('_')?.parse::<u64>().ok()?)
+    };
+
     Some(BackupName {
         save: save.to_owned(),
         taken_at,
-        counter: Some(counter),
+        automatic,
+        counter,
     })
 }
 
@@ -230,7 +252,7 @@ fn walk_error(root: &Path) -> impl Fn(walkdir::Error) -> OpError + use<'_> {
             path,
             source: err
                 .into_io_error()
-                .unwrap_or_else(|| io::Error::other("dizin ağacında döngü var")),
+                .unwrap_or_else(|| io::Error::other("the directory tree contains a loop")),
         }
     }
 }
@@ -269,7 +291,7 @@ fn apply_mtime(source: &Path, target: &Path, mtime: filetime::FileTime) {
     }
 
     log::warn!(
-        "Değişiklik zamanı taşınamadı: {} -> {}",
+        "Could not carry over the modification time: {} -> {}",
         source.display(),
         target.display()
     );
@@ -482,7 +504,7 @@ pub fn copy_save(
         let relative = entry
             .path()
             .strip_prefix(source)
-            .expect("walkdir kökün altındaki yolları üretir")
+            .expect("walkdir only yields paths below its root")
             .to_path_buf();
 
         if entry.file_type().is_dir() {
@@ -576,10 +598,15 @@ pub fn restore_save(
     Ok(())
 }
 
-/// Keeps the newest `keep` backups of a save, deletes the rest.
+/// Keeps the newest `keep` automatic backups of a save, deletes the rest.
 ///
 /// For auto-backup: a scheduler that runs continuously without pruning would
 /// fill up the disk.
+///
+/// **Only backups marked as automatic are deleted or counted.** A manual
+/// backup, the copy a restore sets aside, and any backup from before the mark
+/// existed stay until the user deletes them: a leftover folder costs disk
+/// space, a wrongly deleted one cannot be brought back.
 ///
 /// Returns the number of backups removed. A single backup failing to delete
 /// doesn't fail the operation — pruning is a maintenance task, not the
@@ -588,7 +615,7 @@ pub fn restore_save(
 /// # Errors
 ///
 /// Returns an error if `map_dir` cannot be read.
-pub fn prune_backups(map_dir: &Path, save: &str, keep: usize) -> Result<usize, OpError> {
+pub fn prune_automatic_backups(map_dir: &Path, save: &str, keep: usize) -> Result<usize, OpError> {
     let entries = fs::read_dir(map_dir).map_err(OpError::io(map_dir))?;
 
     let mut found: Vec<(PathBuf, BackupName)> = entries
@@ -597,7 +624,7 @@ pub fn prune_backups(map_dir: &Path, save: &str, keep: usize) -> Result<usize, O
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             let parsed = parse_backup_name(&name)?;
-            (parsed.save == save).then(|| (entry.path(), parsed))
+            (parsed.automatic && parsed.save == save).then(|| (entry.path(), parsed))
         })
         .collect();
 
@@ -612,7 +639,7 @@ pub fn prune_backups(map_dir: &Path, save: &str, keep: usize) -> Result<usize, O
     for (path, _) in found.into_iter().skip(keep) {
         match fs::remove_dir_all(&path) {
             Ok(()) => removed += 1,
-            Err(error) => log::warn!("Eski yedek silinemedi {}: {error}", path.display()),
+            Err(error) => log::warn!("Could not delete old backup {}: {error}", path.display()),
         }
     }
     Ok(removed)
@@ -699,7 +726,7 @@ pub fn export_saves(
         for path in walk_files(source)? {
             let relative = path
                 .strip_prefix(base)
-                .expect("walkdir kökün altındaki yolları üretir")
+                .expect("walkdir only yields paths below its root")
                 .to_path_buf();
             files.push((path, relative));
         }
@@ -746,40 +773,51 @@ fn conflicts_in<R: io::Read + io::Seek>(
     target_dir: &Path,
 ) -> Vec<String> {
     let mut top_level = std::collections::BTreeSet::new();
-    // A name that does not decode is skipped here: `enclosed_name()` returns
-    // `None` for it, so `import_save` rejects the archive as `UnsafePath`
-    // before it can overwrite anything.
+    // A name that does not decode or is not a plain relative path is skipped
+    // here: `import_save` rejects the archive as `UnsafePath` before it can
+    // overwrite anything, and reporting it as a "conflict" would hide the
+    // real reason.
     for name in archive.file_names().filter_map(Result::ok) {
-        if name.trim().is_empty() {
-            continue;
-        }
-        if let Some(first) = name.replace('\\', "/").split('/').next()
-            && !first.is_empty()
-            && is_plain_component(first)
-        {
+        if let Some(first) = top_level_name(&name) {
             top_level.insert(first.to_string());
         }
     }
 
     top_level
         .into_iter()
-        .filter(|name| target_dir.join(name).exists())
+        .filter(|name| entry_exists(&target_dir.join(name)))
         .collect()
 }
 
-/// Whether a component is an ordinary name — not `..`, `.`, a root, or a
-/// drive letter.
+/// Whether an archive entry name is a plain relative path.
 ///
-/// The conflict scan must filter these out. Since `target_dir.join("..")`
-/// **always** exists for an entry starting with `..`, every archive trying
-/// to escape the target would turn into a misleading "conflict" error. An
-/// escape attempt is a security error, not a conflict; `enclosed_name()`
-/// inside `import_save` rejects it under its own name.
-fn is_plain_component(component: &str) -> bool {
-    matches!(
-        Path::new(component).components().next(),
-        Some(std::path::Component::Normal(_))
-    )
+/// The `enclosed_name()` of the `zip` crate is not enough on its own: it
+/// normalizes where we want to refuse. It drops a leading `/` or drive letter
+/// and turns `x/../SaveA/f` into `SaveA/f`, so an entry could land in a folder
+/// its raw name does not mention.
+fn is_plain_relative(name: &str) -> bool {
+    let has_drive = matches!(name.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    !has_drive
+        && !name.starts_with(['/', '\\'])
+        && !name.split(['/', '\\']).any(|component| component == "..")
+}
+
+/// The folder (or loose file) an entry lands in directly below the target.
+///
+/// `.` components are skipped because extraction skips them too: `bsdtar`
+/// writes `./SaveA/...`, and comparing the raw first component would look for
+/// a save named `.`.
+fn top_level_name(name: &str) -> Option<&str> {
+    if !is_plain_relative(name) {
+        return None;
+    }
+    name.split(['/', '\\'])
+        .find(|component| !component.is_empty() && *component != ".")
+}
+
+/// Whether anything sits at `path`, including a dangling symlink.
+fn entry_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
 }
 
 /// The top-level names in the archive that already exist inside `target_dir`.
@@ -801,17 +839,10 @@ pub fn archive_conflicts(zip_path: &Path, target_dir: &Path) -> Result<Vec<Strin
 /// A guard that rolls back the newly created top-level entries if the
 /// operation is interrupted midway.
 ///
-/// This is **safe**, because [`import_save`] runs the conflict check on the
-/// archive handle it opens itself, before extraction begins: it's guaranteed
-/// that no top-level name in the target clashes, so everything we delete is
-/// something this operation itself produced.
-///
-/// The check is deliberately inside `import_save`. Previously it relied on
-/// the caller having already called [`archive_conflicts`]; a caller that
-/// skipped the check would, on an error, cause this guard to delete the
-/// user's **existing** saves. The precondition is now enforced by structure,
-/// not by a comment — the same rationale as [`ProgressSink`] merging
-/// progress with cancellation.
+/// Everything it deletes was created by this operation: a top-level name is
+/// recorded only through [`RollbackGuard::claim`], which refuses a name that
+/// already exists. The user's own saves can therefore never end up in `roots`,
+/// whatever the up-front conflict check concluded from the entry names.
 struct RollbackGuard {
     target_dir: PathBuf,
     roots: std::collections::BTreeSet<String>,
@@ -827,11 +858,22 @@ impl RollbackGuard {
         }
     }
 
-    fn record(&mut self, relative: &Path) {
-        if let Some(first) = relative.components().next() {
-            self.roots
-                .insert(first.as_os_str().to_string_lossy().into_owned());
+    /// Takes ownership of the top-level name `relative` lands in.
+    ///
+    /// Fails if that name exists and was not created by this operation.
+    fn claim(&mut self, relative: &Path) -> Result<(), OpError> {
+        let Some(first) = relative.components().next() else {
+            return Ok(());
+        };
+        let name = first.as_os_str().to_string_lossy().into_owned();
+        if self.roots.contains(&name) {
+            return Ok(());
         }
+        if entry_exists(&self.target_dir.join(&name)) {
+            return Err(OpError::Conflicts(vec![name]));
+        }
+        self.roots.insert(name);
+        Ok(())
     }
 
     fn disarm(mut self) {
@@ -885,11 +927,9 @@ pub fn import_save(
 
     // The conflict check runs on **this function's own** handle. The UI
     // also checks up front separately (so it can show an error before the
-    // progress window even opens), but `RollbackGuard`'s safety no longer
-    // depends on that call having been made. Side benefit: the archive file
-    // can't be swapped out between the check and extraction — the handle
-    // stays open in between, whereas the file could be replaced between two
-    // separate opens.
+    // progress window even opens), but the archive file could be replaced
+    // between two separate opens. It exists to report every clashing name at
+    // once; what keeps existing saves safe is `RollbackGuard::claim` below.
     let conflicts = conflicts_in(&archive, target_dir);
     if !conflicts.is_empty() {
         return Err(OpError::Conflicts(conflicts));
@@ -925,10 +965,11 @@ pub fn import_save(
         sink.tick(index as u64 + 1, total)?;
 
         let mut entry = archive.by_index(index)?;
-        let relative = entry.enclosed_name().ok_or_else(|| {
+        let is_plain = entry.name().is_ok_and(|name| is_plain_relative(&name));
+        let relative = entry.enclosed_name().filter(|_| is_plain).ok_or_else(|| {
             OpError::UnsafePath(String::from_utf8_lossy(entry.name_raw()).into_owned())
         })?;
-        guard.record(&relative);
+        guard.claim(&relative)?;
 
         let output = target_dir.join(&relative);
         if entry.is_dir() {

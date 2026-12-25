@@ -71,7 +71,7 @@ pub fn init() -> Option<LoggerHandle> {
         Ok(handle) => Some(handle),
         Err(err) => {
             eprintln!(
-                "Günlük dosyası açılamadı ({}): {err}. Yalnızca stderr kullanılacak.",
+                "Could not open the log file ({}): {err}. Using stderr only.",
                 directory.display()
             );
             flexi_logger::Logger::try_with_env_or_str(level)
@@ -107,11 +107,11 @@ mod tests {
     #[test]
     fn file_logger_writes_into_the_requested_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let handle = file_logger("info", dir.path()).expect("logger kurulmalı");
+        let handle = file_logger("info", dir.path()).expect("the logger must start");
 
         // The file is created lazily: the directory stays empty until a
         // record is written and the buffer is flushed.
-        ::log::info!("test kaydı");
+        ::log::info!("test record");
         handle.flush();
 
         let created: Vec<_> = std::fs::read_dir(dir.path())
@@ -120,7 +120,7 @@ mod tests {
             .collect();
         assert!(
             created.iter().any(|name| name.contains("debug")),
-            "günlük dosyası oluşmadı: {created:?}"
+            "no log file was created: {created:?}"
         );
     }
 }
