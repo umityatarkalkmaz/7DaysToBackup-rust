@@ -1273,7 +1273,10 @@ mod tests {
     #[test]
     fn read_dir_names_is_empty_for_a_missing_directory() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(read_dir_names(&dir.path().join("nope")).is_empty());
+        assert_eq!(
+            read_dir_names(&dir.path().join("nope")),
+            Vec::<String>::new()
+        );
     }
 
     /// An `Instant` from one second ago; simulates the automatic backup's

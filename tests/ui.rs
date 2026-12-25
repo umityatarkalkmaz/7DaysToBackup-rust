@@ -6,6 +6,10 @@
 //! entire available vertical space and pushed the four action buttons off
 //! the window.
 
+// `allow-unwrap-in-tests` covers `#[test]` functions only; the helpers in this
+// file are test code as well.
+#![allow(clippy::unwrap_used)]
+
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use std::path::{Path, PathBuf};

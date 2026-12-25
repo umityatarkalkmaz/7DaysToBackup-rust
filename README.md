@@ -60,7 +60,7 @@ tar -xzf 7DaysToBackup-rust-linux.tar.gz
 
 ## Kaynaktan derleme
 
-Rust stable 1.97 veya üstü gerekir (`rust-toolchain.toml` sürümü sabitler).
+Rust stable 1.99 veya üstü gerekir (`rust-toolchain.toml` sürümü sabitler).
 
 ```bash
 git clone https://github.com/umityatarkalkmaz/7DaysToBackup-rust

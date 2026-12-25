@@ -4,6 +4,10 @@
 //! tests deliberately assert the opposite of what Python claims; noted at
 //! the relevant spots.
 
+// `allow-unwrap-in-tests` covers `#[test]` functions only; the helpers in this
+// file are test code as well.
+#![allow(clippy::unwrap_used)]
+
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -807,10 +811,9 @@ fn conflicts_ignores_an_entry_that_escapes_the_target() {
     let target = dir.path().join("maps");
     fs::create_dir_all(&target).unwrap();
 
-    assert!(
-        ops::archive_conflicts(&zip_path, &target)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        ops::archive_conflicts(&zip_path, &target).unwrap(),
+        Vec::<String>::new()
     );
 }
 
@@ -821,10 +824,9 @@ fn no_conflicts_when_the_target_is_clean() {
     let target = dir.path().join("maps");
     fs::create_dir_all(&target).unwrap();
 
-    assert!(
-        ops::archive_conflicts(&zip_path, &target)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        ops::archive_conflicts(&zip_path, &target).unwrap(),
+        Vec::<String>::new()
     );
 }
 
