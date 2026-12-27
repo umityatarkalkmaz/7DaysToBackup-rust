@@ -359,9 +359,13 @@ impl BackupApp {
             self.status = Some(match outcome {
                 Outcome::Success(_) => fill1(strings.auto_backup_done, now_label()),
                 Outcome::Cancelled => strings.cancelled.to_string(),
-                Outcome::Error(message) => {
-                    log::error!("Otomatik yedekleme başarısız: {message}");
-                    format!("{} {message}", strings.backup_error)
+                Outcome::Error(error) => {
+                    log::error!("Automatic backup failed: {error}");
+                    format!(
+                        "{}: {}",
+                        strings.backup_error,
+                        self.lang.describe_error(&error)
+                    )
                 }
             });
             return;
@@ -384,9 +388,13 @@ impl BackupApp {
                 Dialog::Info(strings.restore_success.to_string())
             }
             Outcome::Cancelled => Dialog::Info(strings.cancelled.to_string()),
-            Outcome::Error(message) => {
-                log::error!("{}: {message}", self.error_text(kind));
-                Dialog::Error(format!("{}\n\n{message}", self.error_text(kind)))
+            Outcome::Error(error) => {
+                log::error!("{kind:?} failed: {error}");
+                Dialog::Error(format!(
+                    "{}\n\n{}",
+                    self.error_text(kind),
+                    self.lang.describe_error(&error)
+                ))
             }
         });
     }
@@ -436,7 +444,7 @@ impl BackupApp {
                 })
                 .collect::<Result<Vec<_>, crate::core::OpError>>()?;
 
-            log::info!("Yedek {pairs:?}");
+            log::info!("Back up {pairs:?}");
             ops::copy_saves(&pairs, sink)
         });
     }
@@ -492,7 +500,7 @@ impl BackupApp {
                 *guard = Some(zip_path.clone());
             }
 
-            log::info!("Dışa aktar {sources:?} -> {}", zip_path.display());
+            log::info!("Export {sources:?} -> {}", zip_path.display());
             ops::export_saves(&sources, &zip_path, ops::DEFAULT_COMPRESSION_LEVEL, sink)
         });
     }
@@ -518,9 +526,11 @@ impl BackupApp {
         // rejected before a single byte is written.
         match ops::archive_conflicts(&zip_path, &target) {
             Err(error) => {
+                log::error!("Import check failed: {error}");
                 self.dialog = Some(Dialog::Error(format!(
-                    "{}\n\n{error}",
-                    strings.import_error
+                    "{}\n\n{}",
+                    strings.import_error,
+                    self.lang.describe_error(&error)
                 )));
                 return;
             }
@@ -535,7 +545,7 @@ impl BackupApp {
             Ok(_) => {}
         }
 
-        log::info!("İçe aktar {} -> {}", zip_path.display(), target.display());
+        log::info!("Import {} -> {}", zip_path.display(), target.display());
         self.start(ctx, TaskKind::Import, true, move |sink| {
             ops::import_save(&zip_path, &target, ops::MAX_EXTRACT_BYTES, sink)
         });
@@ -570,11 +580,12 @@ impl BackupApp {
         self.lang = lang;
         self.config.language = lang.code().to_string();
         if let Err(error) = self.config.save(&self.config_path) {
-            log::warn!("Dil ayarı kaydedilemedi: {error}");
+            log::warn!("Could not save the language setting: {error}");
         }
-        // Refreshed only because the error text depends on the language;
-        // Python rereads the whole map list here, which isn't necessary.
-        if self.status.is_some() {
+        // Only the missing-folder notice is rebuilt in the new language. The
+        // same line also carries the result of an automatic backup, and that
+        // must not turn into "folder not found".
+        if self.status.is_some() && !self.saves_root.is_dir() {
             self.status = Some(fill1(
                 self.strings().saves_missing,
                 self.saves_root.display(),
@@ -613,7 +624,7 @@ impl BackupApp {
                 let labels: Vec<String> = self
                     .backups
                     .iter()
-                    .map(|(_, parsed)| format_backup(parsed))
+                    .map(|(_, parsed)| format_backup(parsed, strings))
                     .collect();
                 selectable_list(
                     &mut columns[2],
@@ -729,7 +740,7 @@ impl BackupApp {
         let label = self
             .selected_backup
             .and_then(|index| self.backups.get(index))
-            .map(|(_, parsed)| format_backup(parsed))
+            .map(|(_, parsed)| format_backup(parsed, self.strings()))
             .unwrap_or_default();
 
         self.dialog = Some(Dialog::Confirm {
@@ -749,7 +760,7 @@ impl BackupApp {
         let label = self
             .selected_backup
             .and_then(|index| self.backups.get(index))
-            .map(|(_, parsed)| format_backup(parsed))
+            .map(|(_, parsed)| format_backup(parsed, self.strings()))
             .unwrap_or_default();
 
         self.dialog = Some(Dialog::Confirm {
@@ -833,12 +844,19 @@ impl BackupApp {
             }
             Dialog::Confirm { text, action } => {
                 let mut answer = None;
+                // An automatic backup may have started behind the question.
+                // The answer has to wait for it: starting a second operation
+                // would delete or rename the save while it is being copied.
+                let idle = self.task.is_none();
                 egui::Modal::new(Id::new("confirm")).show(ctx, |ui| {
                     ui.set_width(DIALOG_WIDTH);
                     ui.label(&text);
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button(strings.confirm_yes).clicked() {
+                        if ui
+                            .add_enabled(idle, egui::Button::new(strings.confirm_yes))
+                            .clicked()
+                        {
                             answer = Some(true);
                         }
                         if ui.button(strings.confirm_no).clicked() {
@@ -923,11 +941,11 @@ impl BackupApp {
         self.start(ctx, TaskKind::Backup, true, move |sink| {
             // Compute destination in the worker thread, inside catch_unwind's scope.
             let mut name = source.clone().into_os_string();
-            name.push(format!("{}{}", ops::BACKUP_MARKER, ops::timestamp_suffix()));
+            name.push(ops::automatic_backup_suffix());
             let destination = ops::unique_path(PathBuf::from(name), PathKind::Dir)?;
 
             log::info!(
-                "Otomatik yedek {} -> {}",
+                "Automatic backup {} -> {}",
                 source.display(),
                 destination.display()
             );
@@ -937,9 +955,9 @@ impl BackupApp {
             // there's no reason to wait for the UI's turn, and the error path
             // stays in one place.
             if let Some(keep) = keep {
-                let removed = ops::prune_backups(&map_dir, &save, keep)?;
+                let removed = ops::prune_automatic_backups(&map_dir, &save, keep)?;
                 if removed > 0 {
-                    log::info!("{removed} eski yedek budandı");
+                    log::info!("Pruned {removed} old automatic backups");
                 }
             }
             Ok(())
@@ -949,7 +967,7 @@ impl BackupApp {
     fn run(&mut self, ctx: &Context, action: PendingAction) {
         match action {
             PendingAction::Delete(sources) => {
-                log::info!("Sil {sources:?}");
+                log::info!("Delete {sources:?}");
                 // Not cancellable: a delete interrupted midway leaves a
                 // partially deleted save.
                 self.start(ctx, TaskKind::Delete, false, move |sink| {
@@ -957,7 +975,7 @@ impl BackupApp {
                 });
             }
             PendingAction::DeleteBackup(source) => {
-                log::info!("Yedek sil {}", source.display());
+                log::info!("Delete backup {}", source.display());
                 self.start(ctx, TaskKind::Delete, false, move |sink| {
                     ops::delete_save(&source, sink)
                 });
@@ -973,7 +991,7 @@ impl BackupApp {
                     let safety = ops::unique_path(PathBuf::from(safety_name), PathKind::Dir)?;
 
                     log::info!(
-                        "Geri yükle {} -> {} (önceki hâl {})",
+                        "Restore {} -> {} (previous state {})",
                         backup.display(),
                         save.display(),
                         safety.display()
@@ -986,6 +1004,15 @@ impl BackupApp {
 }
 
 impl eframe::App for BackupApp {
+    /// Closing the window ends the process, and the worker thread with it.
+    /// See [`TaskHandle::stop_and_wait`] for why that must not happen midway.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(task) = self.task.take() {
+            log::info!("Closing while an operation is running; waiting for it to stop");
+            task.stop_and_wait();
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_task();
@@ -1099,13 +1126,19 @@ fn now_label() -> String {
 ///
 /// The date is shown, not the folder name: `SaveA_backup_2026.08.16-14.30.00`
 /// tells the user nothing, "16.08.2026 14:30:00" does. A second backup within
-/// the same second is distinguished by its counter.
-fn format_backup(parsed: &ops::BackupName) -> String {
+/// the same second is distinguished by its counter. An automatic backup is
+/// labelled, because the app deletes only those by itself.
+fn format_backup(parsed: &ops::BackupName, strings: &Strings) -> String {
     let stamp = parsed.taken_at.format("%d.%m.%Y %H:%M:%S");
-    match parsed.counter {
-        Some(counter) => format!("{stamp} ({counter})"),
-        None => stamp.to_string(),
-    }
+    let counter = parsed
+        .counter
+        .map_or_else(String::new, |counter| format!(" ({counter})"));
+    let tag = if parsed.automatic {
+        format!(" ({})", strings.auto_backup_tag)
+    } else {
+        String::new()
+    };
+    format!("{stamp}{counter}{tag}")
 }
 
 /// Paints an explanation instead of an empty list.
@@ -1273,7 +1306,10 @@ mod tests {
     #[test]
     fn read_dir_names_is_empty_for_a_missing_directory() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(read_dir_names(&dir.path().join("nope")).is_empty());
+        assert_eq!(
+            read_dir_names(&dir.path().join("nope")),
+            Vec::<String>::new()
+        );
     }
 
     /// An `Instant` from one second ago; simulates the automatic backup's
@@ -1321,8 +1357,22 @@ mod tests {
         app.next_auto_backup = Some(an_instant_a_second_ago());
         app.poll_auto_backup(&ctx);
 
-        assert!(app.task.is_some(), "otomatik yedek başlamadı");
-        assert!(app.task_is_automatic, "otomatik olarak işaretlenmedi");
+        assert!(app.task.is_some(), "the automatic backup did not start");
+        assert!(app.task_is_automatic, "the task is not marked as automatic");
+    }
+
+    #[test]
+    fn the_history_labels_automatic_backups() {
+        for (name, label) in [
+            ("SaveA_backup_2026.08.16-14.30.00", "16.08.2026 14:30:00"),
+            (
+                "SaveA_backup_2026.08.16-14.30.00_auto_2",
+                "16.08.2026 14:30:00 (2) (automatic)",
+            ),
+        ] {
+            let parsed = ops::parse_backup_name(name).unwrap();
+            assert_eq!(format_backup(&parsed, Lang::En.strings()), label);
+        }
     }
 
     #[test]
@@ -1345,7 +1395,7 @@ mod tests {
 
         assert!(
             !app.task_is_automatic,
-            "süren işin üstüne otomatik yedek bindi"
+            "an automatic backup started on top of a running task"
         );
         // Should still be written for the next round though.
         assert!(app.next_auto_backup.unwrap() > std::time::Instant::now());
@@ -1358,7 +1408,7 @@ mod tests {
         app.next_auto_backup = Some(an_instant_a_second_ago());
         app.poll_auto_backup(&ctx);
 
-        assert!(app.task.is_none(), "seçim yokken yedek alındı");
+        assert!(app.task.is_none(), "a backup was taken without a selection");
     }
 
     #[test]
@@ -1370,6 +1420,131 @@ mod tests {
 
         assert_eq!(app.next_auto_backup, None);
         assert!(app.task.is_none());
+    }
+
+    /// Lists the folders in the fixture's only map.
+    fn map_entries(dir: &tempfile::TempDir) -> Vec<String> {
+        read_dir_names(&dir.path().join("Navezgane"))
+    }
+
+    #[test]
+    fn closing_the_window_mid_backup_leaves_no_partial_backup() {
+        // The process used to end while the worker was still copying. Its
+        // cleanup guard never ran, and the half-copied folder stayed in the
+        // history, indistinguishable from a complete backup.
+        let (mut app, dir) = app_with(|_| {});
+        let save = dir.path().join("Navezgane").join("SaveA");
+        for index in 0..2_000 {
+            std::fs::write(save.join(format!("r.{index}.7rg")), vec![0u8; 4096]).unwrap();
+        }
+        app.selected_map = Some(0);
+        app.rescan_saves();
+        app.selected_saves.insert(0);
+        app.on_backup(&Context::default());
+        while map_entries(&dir).len() < 2 {
+            std::thread::yield_now();
+        }
+
+        eframe::App::on_exit(&mut app, None);
+
+        // What is on disk at this instant is what the user is left with.
+        assert_eq!(map_entries(&dir), vec!["SaveA".to_string()]);
+    }
+
+    #[test]
+    fn the_automatic_backup_cleans_up_after_itself_only() {
+        // A manual backup used to count as one of the "backups to keep", so
+        // the timer deleted it once enough newer ones had piled up.
+        let (mut app, dir) = app_with(|config| {
+            config.auto_backup_minutes = 1;
+            config.auto_backup_keep = 1;
+        });
+        let map = dir.path().join("Navezgane");
+        let manual = "SaveA_backup_2020.01.01-10.00.00";
+        let automatic = "SaveA_backup_2020.01.02-10.00.00_auto";
+        std::fs::create_dir(map.join(manual)).unwrap();
+        std::fs::create_dir(map.join(automatic)).unwrap();
+        app.selected_map = Some(0);
+        app.rescan_saves();
+        app.selected_saves.insert(0);
+
+        app.next_auto_backup = Some(an_instant_a_second_ago());
+        app.poll_auto_backup(&Context::default());
+        while app.task.is_some() {
+            app.poll_task();
+            std::thread::yield_now();
+        }
+
+        let left = map_entries(&dir);
+        assert!(left.iter().any(|name| name == manual), "{left:?}");
+        assert!(!left.iter().any(|name| name == automatic), "{left:?}");
+        assert_eq!(left.len(), 3, "save, manual, new automatic: {left:?}");
+    }
+
+    #[test]
+    fn a_confirmed_action_never_replaces_a_running_task() {
+        // An automatic backup can start while a confirmation window is open.
+        // Answering "yes" in that frame used to drop the running task's
+        // handle and delete the save while the backup was still reading it.
+        use egui_kittest::kittest::Queryable;
+
+        let (app, dir) = app_with(|_| {});
+        let save = dir.path().join("Navezgane").join("SaveA");
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(900.0, 600.0))
+            .build_eframe(move |_cc| app);
+        harness.state_mut().dialog = Some(Dialog::Confirm {
+            text: "delete?".to_string(),
+            action: PendingAction::Delete(vec![save.clone()]),
+        });
+        harness.run();
+
+        // The click is queued first, the task starts before the next frame.
+        harness.get_by_label("Evet").click();
+        let noop_wake: task::Wake = Arc::new(|| {});
+        harness.state_mut().task = Some(task::spawn(TaskKind::Backup, true, &noop_wake, |sink| {
+            loop {
+                sink.tick(0, 1)?;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }));
+        for _ in 0..3 {
+            harness.step();
+        }
+
+        let app = harness.state();
+        assert_eq!(app.task.as_ref().unwrap().kind(), TaskKind::Backup);
+        assert!(save.is_dir(), "the save was deleted under a running backup");
+        assert!(
+            matches!(app.dialog, Some(Dialog::Confirm { .. })),
+            "the question must stay open so the user can answer it again"
+        );
+    }
+
+    #[test]
+    fn changing_the_language_does_not_turn_the_status_into_a_false_alarm() {
+        // The status line also carries the result of an automatic backup.
+        // A language change used to rewrite any status as "save folder not
+        // found", although the folder was there.
+        let (mut app, _dir) = app_with(|_| {});
+        app.status = Some("Automatic backup taken (10:00:00)".to_string());
+
+        app.set_language(Lang::En);
+
+        let missing = fill1(Lang::En.strings().saves_missing, app.saves_root.display());
+        assert_ne!(app.status, Some(missing));
+    }
+
+    #[test]
+    fn changing_the_language_translates_the_missing_folder_notice() {
+        let (mut app, _dir) = app_with(|_| {});
+        app.saves_root = app.saves_root.join("missing");
+        app.status = Some("old notice".to_string());
+
+        app.set_language(Lang::En);
+
+        let missing = fill1(Lang::En.strings().saves_missing, app.saves_root.display());
+        assert_eq!(app.status, Some(missing));
     }
 
     #[test]

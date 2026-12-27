@@ -2,63 +2,68 @@
 name = "seven-days-to-backup"
 version = "0.1.0"
 edition = "2024"
-description = "7 Days to Die save yedekleme aracı"
+rust-version = "1.99"
+description = "Save backup tool for 7 Days to Die"
 license = "MIT"
 repository = "https://github.com/umityatarkalkmaz/7DaysToBackup-rust"
 
-# Hiçbir yerde `unsafe` kullanılmıyor (grep doğrulandı); bu satır ileride
-# sessizce bir `unsafe` blok/fonksiyon eklenmesini derleme hatasına çevirir.
+# No `unsafe` anywhere; this line turns one that slips in later into a compile
+# error.
 [lints.rust]
 unsafe_code = "forbid"
 
-# CI zaten `cargo clippy --all-targets -- -D warnings` çalıştırıyor; buradaki
-# `warn` seviyesi CI'da o `-D warnings` ile sert hataya dönüşürken yerelde ve
-# rust-analyzer'da uyarı olarak kalır. `priority = -1` gelecekte eklenecek
-# tekil clippy kurallarının bu grup ayarını ezebilmesi için gerekli.
+# CI runs `cargo clippy --all-targets -- -D warnings`, so `warn` here is a hard
+# failure there and a plain warning locally and in rust-analyzer.
+# `priority = -1` lets the single lints below override the group.
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+# Restriction lints enabled on purpose:
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "warn"
+dbg_macro = "warn"
 
 [profile.release]
 lto = true
 codegen-units = 1
 strip = true
-# `panic = "abort"` bilerek kullanılmıyor. Abort, panikleyen iş parçacığıyla
-# birlikte tüm uygulamayı öldürür; oysa `task::TaskHandle::poll` çalışan bir
-# işlemin çökmesini yakalayıp kullanıcıya hata olarak gösterebiliyor. Birkaç yüz
-# kilobaytlık ikili boyutu, çöken bir yedeklemeden sonra uygulamanın ayakta
-# kalmasından daha değerli değil.
+# `panic = "abort"` is deliberately not used. Abort kills the whole application
+# together with the panicking thread, whereas `task::TaskHandle::poll` can catch
+# a crashed operation and show it to the user as an error. A few hundred
+# kilobytes of binary size are not worth more than an application that is still
+# standing after a crashed backup.
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 dirs = "6.0.0"
-# Varsayılan özellikler bilerek kapalı. eframe'in varsayılanı `glow` **değil**
-# `wgpu`; yani seçim yapılmadığında `wgpu-core` + `wgpu-hal` + `naga` grafiğinin
-# tamamı ikiliye giriyor. Dört düğme ve iki liste çizen bir uygulama için OpenGL
-# 3.3 fazlasıyla yeterli. Ölçüldü: ikili 20.514.536 → 14.969.920 bayt (−%27),
-# temiz release derlemesi 145 s → 105 s, crate 316 → 257.
+# Default features are deliberately off. eframe's default is **not** `glow` but
+# `wgpu`, so without a choice the whole `wgpu-core` + `wgpu-hal` + `naga` graph
+# ends up in the binary. For an application that draws a few buttons and lists,
+# OpenGL 3.3 is more than enough. Measured: binary 20,514,536 -> 14,969,920
+# bytes (-27%), clean release build 145 s -> 105 s, crates 316 -> 257.
 #
-# `links` de düşürüldü: bağlantı açma işini `open` crate'i yapıyor.
-# `main.rs` değişmiyor — yalnız `glow` açıkken `Renderer::default()` `Glow` döner.
+# `links` is dropped too: the `open` crate already opens links and folders.
+# `main.rs` does not change: with only `glow` enabled, `Renderer::default()`
+# returns `Glow`.
 eframe = { version = "0.36.1", default-features = false, features = [
     "accesskit",
     "glow",
     "wayland",
     "x11",
 ] }
-# `default_fonts` kapalı: o özellik dört fontu birden gömüyor (Ubuntu-Light
-# 361.676 B, Hack 309.408 B, NotoEmoji 418.804 B, emoji-icon-font 324.132 B) ve
-# hepsi `FontDefinitions::default()` üzerinden canlı kalıyor. Uygulama ne
-# monospace ne emoji kullanıyor; `ui::theme::fonts()` yalnız Ubuntu-Light'ı
-# yüklüyor. Depoya font dosyası eklemeye gerek yok — `epaint_default_fonts` her
-# fontu ayrı `pub const` olarak veriyor, yalnız referanslanan sabit ikiliye giriyor.
+# `default_fonts` is off: that feature embeds four fonts (Ubuntu-Light
+# 361,676 B, Hack 309,408 B, NotoEmoji 418,804 B, emoji-icon-font 324,132 B) and
+# `FontDefinitions::default()` keeps all of them alive. The application uses
+# neither monospace nor emoji; `ui::theme::fonts()` loads only Ubuntu-Light.
+# No font file is needed in the repository: `epaint_default_fonts` exposes each
+# font as its own `pub const`, and only the referenced one reaches the binary.
 egui = { version = "0.36.1", default-features = false }
 epaint_default_fonts = "0.36.1"
 filetime = "0.2.29"
 flexi_logger = "0.31.10"
 log = "0.4.33"
 open = "5.4.1"
-# Pencere ikonunu çözmek için. `IconData` ham RGBA istiyor; ham gömmek 256x256'da
-# 256 KB eder, PNG 24 KB. Saf Rust, küçük.
+# Decodes the window icon. `IconData` wants raw RGBA; embedding it raw at
+# 256x256 costs 256 KB, the PNG is 24 KB. Pure Rust and small.
 png = "0.18.1"
 rfd = "0.17.2"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -66,29 +71,29 @@ serde_json = "1.0.157"
 tempfile = "3.27.0"
 thiserror = "2.0.20"
 walkdir = "2.5.0"
-# Yalnız deflate. Varsayılan özellikler aes-crypto, bzip2, deflate64, lzma, ppmd,
-# zstd ve xz'yi de derliyordu; uygulama `CompressionMethod::Deflated` dışında bir
-# şey yazmıyor ve Python sürümüyle karşılıklı uyum da yalnız deflate üzerinden
-# kurulu. Ölçüldü: ikili −1.196.088 bayt, crate 316 → 282.
+# Deflate only. The default features also built aes-crypto, bzip2, deflate64,
+# lzma, ppmd, zstd and xz; the application writes nothing but
+# `CompressionMethod::Deflated`, and compatibility with the Python version rests
+# on deflate alone. Measured: binary -1,196,088 bytes, crates 316 -> 282.
 #
-# Güvenlik yan faydası: `zstd-sys` grafikten çıkıyor — saldırgan verisi
-# ayrıştıran tek C kütüphanesi oydu (`libbz2-rs-sys` ve `lzma-rust2` Rust'tır).
+# Security side benefit: `zstd-sys` leaves the graph. It was the only C library
+# parsing untrusted data (`libbz2-rs-sys` and `lzma-rust2` are Rust).
 #
-# Bedeli: 7-Zip ile LZMA/zstd seçilerek üretilmiş bir arşiv artık açılamaz;
-# sessizce değil, `OpError::Zip` mesajıyla reddedilir.
+# The cost: an archive made with 7-Zip using LZMA or zstd can no longer be
+# opened; it is rejected with `OpError::Zip`, not silently.
 zip = { version = "9.9.0", default-features = false, features = [
     "deflate-flate2-zlib-rs",
 ] }
 
 [dev-dependencies]
-# Font kapsama testi için. epaint zaten bu sürümü derliyor, ek maliyeti yok.
-# egui'nin `has_glyph`'i bu iş için kullanılamıyor: yedek karakter bulunamadığında
-# yerine geçen yüz fontun kendisi oluyor ve fonksiyon o fonttaki her karakter için
-# `false` dönüyor.
+# For the font coverage test. epaint already builds this version, so it adds no
+# cost. egui's `has_glyph` cannot do this job: when no fallback character is
+# found, the replacement face is the font itself, and the function returns
+# `false` for every character in that font.
 skrifa = "0.44.0"
 
-# Arayüz testleri accesskit ağacı üzerinden çalışır; render gerekmez.
-# Ekran görüntüsü almak için geçici olarak "wgpu" ve "snapshot" özelliklerini
-# ekleyip `Harness::builder().wgpu()` ile kurun — CI'da her koşuda wgpu
-# derlemeye değmeyecek kadar ağırlar.
+# The interface tests run on the accesskit tree; no rendering is needed.
+# To take a screenshot, temporarily add the "wgpu" and "snapshot" features and
+# build with `Harness::builder().wgpu()`. Compiling wgpu on every CI run is not
+# worth it.
 egui_kittest = { version = "0.36.1", features = ["eframe"] }

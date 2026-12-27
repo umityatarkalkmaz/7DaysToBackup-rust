@@ -145,7 +145,7 @@ mod tests {
         // Let's find out here, not at startup, if the embedded asset is
         // corrupt: `icon()` silently returns `None` on error and the window
         // opens without an icon.
-        let icon = icon().expect("gömülü ikon çözülmeli");
+        let icon = icon().expect("the embedded icon must decode");
         assert_eq!((icon.width, icon.height), (256, 256));
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
         // A fully transparent icon would mean "decoded but empty".
@@ -169,7 +169,7 @@ mod tests {
         let faces: Vec<skrifa::FontRef<'_>> = definitions
             .font_data
             .values()
-            .map(|data| skrifa::FontRef::new(&data.font).expect("gömülü font ayrıştırılamalı"))
+            .map(|data| skrifa::FontRef::new(&data.font).expect("the embedded font must parse"))
             .collect();
         assert!(!faces.is_empty());
 
@@ -181,7 +181,7 @@ mod tests {
                 for glyph in text.chars().filter(|glyph| !glyph.is_control()) {
                     assert!(
                         covered(glyph),
-                        "{lang:?}/{name}: {glyph:?} (U+{:04X}) yüklü fontların hiçbirinde yok -> {text:?}",
+                        "{lang:?}/{name}: {glyph:?} (U+{:04X}) is in none of the loaded fonts -> {text:?}",
                         glyph as u32
                     );
                 }
@@ -196,9 +196,9 @@ mod tests {
         let fonts = fonts();
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             let names = &fonts.families[&family];
-            assert!(!names.is_empty(), "{family:?} ailesi boş");
+            assert!(!names.is_empty(), "family {family:?} is empty");
             for name in names {
-                assert!(fonts.font_data.contains_key(name), "{name} yüklenmemiş");
+                assert!(fonts.font_data.contains_key(name), "{name} is not loaded");
             }
         }
     }

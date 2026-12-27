@@ -6,6 +6,10 @@
 //! entire available vertical space and pushed the four action buttons off
 //! the window.
 
+// `allow-unwrap-in-tests` covers `#[test]` functions only; the helpers in this
+// file are test code as well.
+#![allow(clippy::unwrap_used)]
+
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use std::path::{Path, PathBuf};
@@ -131,11 +135,11 @@ fn the_action_buttons_are_inside_the_window() {
     for label in ACTION_LABELS {
         let node = harness
             .query_by_label(label)
-            .unwrap_or_else(|| panic!("'{label}' düğmesi arayüzde yok"));
+            .unwrap_or_else(|| panic!("no '{label}' button in the interface"));
         let rect = node.rect();
         assert!(
             bounds.contains_rect(rect),
-            "'{label}' düğmesi pencerenin dışında: {rect:?}, pencere {bounds:?}"
+            "the '{label}' button is outside the window: {rect:?}, window {bounds:?}"
         );
     }
 }
@@ -149,10 +153,10 @@ fn the_action_buttons_survive_the_smallest_window() {
     for label in ACTION_LABELS {
         let node = harness
             .query_by_label(label)
-            .unwrap_or_else(|| panic!("'{label}' düğmesi arayüzde yok"));
+            .unwrap_or_else(|| panic!("no '{label}' button in the interface"));
         assert!(
             bounds.contains_rect(node.rect()),
-            "'{label}' asgari pencere boyutunda taşıyor: {:?}",
+            "'{label}' overflows at the minimum window size: {:?}",
             node.rect()
         );
     }
@@ -167,8 +171,8 @@ fn both_lists_are_visible_alongside_the_buttons() {
     for label in ["Map Listesi", "Save Listesi"] {
         let node = harness
             .query_by_label(label)
-            .unwrap_or_else(|| panic!("'{label}' başlığı yok"));
-        assert!(bounds.contains_rect(node.rect()), "'{label}' taşıyor");
+            .unwrap_or_else(|| panic!("no '{label}' heading"));
+        assert!(bounds.contains_rect(node.rect()), "'{label}' overflows");
     }
 }
 
@@ -206,7 +210,7 @@ fn an_out_of_range_ui_scale_is_clamped_before_it_reaches_egui() {
     fixture.config.ui_scale = 99.0;
 
     let zoom = harness(&fixture, WINDOW).ctx.zoom_factor();
-    assert!(zoom <= 3.0, "kırpılmadı: {zoom}");
+    assert!(zoom <= 3.0, "not clamped: {zoom}");
 }
 
 #[test]
@@ -221,7 +225,7 @@ fn a_hostile_ui_scale_falls_back_instead_of_killing_the_window() {
     for label in ACTION_LABELS {
         assert!(
             harness.query_by_label(label).is_some(),
-            "'{label}' çizilmedi"
+            "'{label}' was not painted"
         );
     }
 }
@@ -245,10 +249,10 @@ fn the_action_buttons_survive_the_smallest_window_when_scaled_up() {
     for label in ACTION_LABELS {
         let node = harness
             .query_by_label(label)
-            .unwrap_or_else(|| panic!("'{label}' düğmesi arayüzde yok"));
+            .unwrap_or_else(|| panic!("no '{label}' button in the interface"));
         assert!(
             bounds.contains_rect(node.rect()),
-            "'{label}' {SCALE} ölçekte asgari pencereden taşıyor: {:?}, alan {bounds:?}",
+            "'{label}' overflows the minimum window at scale {SCALE}: {:?}, area {bounds:?}",
             node.rect()
         );
     }
@@ -269,17 +273,17 @@ fn the_three_lists_sit_side_by_side_without_overlapping() {
             let rect = harness.get_by_label(label).rect();
             assert!(
                 rect.min.x >= previous_right,
-                "{size:?}: '{label}' bir öncekinin üstüne biniyor ({rect:?})"
+                "{size:?}: '{label}' overlaps the previous one ({rect:?})"
             );
             assert!(
                 rect.width() > 40.0,
-                "{size:?}: '{label}' sütunu çökmüş ({rect:?})"
+                "{size:?}: the '{label}' column collapsed ({rect:?})"
             );
             previous_right = rect.max.x;
         }
         assert!(
             previous_right <= size.x,
-            "{size:?}: son sütun pencereden taşıyor ({previous_right})"
+            "{size:?}: the last column overflows the window ({previous_right})"
         );
     }
 }
@@ -301,7 +305,7 @@ fn ctrl_click_adds_a_second_save_to_the_selection() {
     // would be is ambiguous.
     assert!(
         harness.query_by_label("Bu save'in yedeği yok").is_some(),
-        "çoklu seçimde geçmiş sütunu boşalmadı"
+        "the history column was not emptied on a multi-selection"
     );
 
     // The backup must take both of them.
@@ -311,7 +315,7 @@ fn ctrl_click_adds_a_second_save_to_the_selection() {
     while harness.query_by_label("Yedekleme başarılı").is_none() {
         assert!(
             std::time::Instant::now() < deadline,
-            "yedekleme zamanında bitmedi"
+            "the backup did not finish in time"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
         harness.step();
@@ -323,11 +327,7 @@ fn ctrl_click_adds_a_second_save_to_the_selection() {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| name.contains("_backup_"))
         .collect();
-    assert_eq!(
-        backups.len(),
-        2,
-        "iki yedek beklenirdi, bulunan: {backups:?}"
-    );
+    assert_eq!(backups.len(), 2, "expected two backups, found: {backups:?}");
     assert!(backups.iter().any(|name| name.starts_with("SaveA_backup_")));
     assert!(backups.iter().any(|name| name.starts_with("SaveB_backup_")));
 }
@@ -352,7 +352,10 @@ fn a_plain_click_replaces_the_selection() {
     let map_dir = PathBuf::from(&fixture.config.custom_save_path).join("Navezgane");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while harness.query_by_label("Yedekleme başarılı").is_none() {
-        assert!(std::time::Instant::now() < deadline, "yedekleme bitmedi");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the backup did not finish"
+        );
         std::thread::sleep(std::time::Duration::from_millis(10));
         harness.step();
     }
@@ -366,7 +369,7 @@ fn a_plain_click_replaces_the_selection() {
     assert_eq!(
         backups.len(),
         1,
-        "yalnız SaveA yedeklenmeliydi: {backups:?}"
+        "only SaveA should have been backed up: {backups:?}"
     );
     assert!(backups[0].starts_with("SaveA_backup_"));
 }
@@ -396,7 +399,7 @@ fn automatic_backup_does_not_fire_before_its_time() {
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().contains("_backup_"))
         .collect();
-    assert!(early.is_empty(), "vakti gelmeden yedek alındı: {early:?}");
+    assert!(early.is_empty(), "a backup was taken too early: {early:?}");
 
     // And no modal should have opened.
     assert!(harness.query_by_label("Kapat").is_none());
@@ -420,16 +423,19 @@ fn automatic_backup_stays_off_when_the_interval_is_zero() {
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().contains("_backup_"))
         .collect();
-    assert!(backups.is_empty(), "kapalıyken yedek alındı: {backups:?}");
+    assert!(
+        backups.is_empty(),
+        "a backup was taken while disabled: {backups:?}"
+    );
 }
 
-// ------------------------------------------------------------------- yedekler
+// ------------------------------------------------------------------- backups
 
 /// Places a fake backup next to a save, with valid naming.
 fn add_backup(root: &Path, map: &str, save: &str, stamp: &str) -> PathBuf {
     let dir = root.join(map).join(format!("{save}_backup_{stamp}"));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("player.ttp"), b"eski").unwrap();
+    std::fs::write(dir.join("player.ttp"), b"old").unwrap();
     dir
 }
 
@@ -450,7 +456,7 @@ fn backups_do_not_appear_in_the_save_list() {
         harness
             .query_by_label("SaveA_backup_2026.08.16-14.30.00")
             .is_none(),
-        "yedek save listesine sızdı"
+        "a backup leaked into the save list"
     );
 }
 
@@ -477,7 +483,7 @@ fn selecting_a_save_shows_its_backups_newest_first() {
     assert!(harness.query_by_label("16.08.2026 14:30:00").is_some());
     assert!(
         harness.query_by_label("15.08.2026 11:00:00").is_none(),
-        "başka save'in yedeği listelendi"
+        "another save's backup was listed"
     );
 }
 
@@ -500,11 +506,11 @@ fn restoring_a_backup_asks_first_and_keeps_the_current_state() {
 
     assert!(
         harness.query_by_label("Hayır").is_some(),
-        "onay penceresi açılmadı"
+        "no confirmation window opened"
     );
     assert!(
         save.join("player.ttp").is_file(),
-        "onay beklenmeden değişti"
+        "it changed without waiting for confirmation"
     );
 
     harness.get_by_label("Hayır").click();
@@ -512,7 +518,7 @@ fn restoring_a_backup_asks_first_and_keeps_the_current_state() {
     assert_eq!(std::fs::read(save.join("player.ttp")).unwrap(), b"player");
 }
 
-// --------------------------------------------------------------------- listeler
+// --------------------------------------------------------------------- lists
 
 #[test]
 fn the_map_list_shows_every_map() {
@@ -536,11 +542,11 @@ fn choosing_a_map_fills_the_save_list() {
 
     assert!(
         harness.query_by_label("SaveA").is_some(),
-        "SaveA listelenmedi"
+        "SaveA is not listed"
     );
     assert!(
         harness.query_by_label("SaveB").is_some(),
-        "SaveB listelenmedi"
+        "SaveB is not listed"
     );
     // The other map's save must not leak through.
     assert!(harness.query_by_label("Alpha").is_none());
@@ -559,7 +565,7 @@ fn switching_maps_replaces_the_save_list() {
     harness.run();
     assert!(
         harness.query_by_label("SaveA").is_none(),
-        "eski liste kaldı"
+        "the old list is still shown"
     );
     assert!(harness.query_by_label("Alpha").is_some());
 }
@@ -589,7 +595,7 @@ fn backing_up_a_save_writes_a_timestamped_copy() {
     while harness.query_by_label("Yedekleme başarılı").is_none() {
         assert!(
             std::time::Instant::now() < deadline,
-            "yedekleme zamanında bitmedi"
+            "the backup did not finish in time"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
         harness.step();
@@ -602,7 +608,7 @@ fn backing_up_a_save_writes_a_timestamped_copy() {
         .filter(|name| name.starts_with("SaveA_backup_"))
         .collect();
 
-    assert_eq!(backups.len(), 1, "beklenen tek yedek, bulunan: {backups:?}");
+    assert_eq!(backups.len(), 1, "expected one backup, found: {backups:?}");
     assert!(map_dir.join(&backups[0]).join("player.ttp").is_file());
 }
 
@@ -624,16 +630,22 @@ fn deleting_a_save_asks_first() {
     // A confirmation window must appear, and nothing should be deleted yet.
     assert!(
         harness.query_by_label("Hayır").is_some(),
-        "onay penceresi açılmadı"
+        "no confirmation window opened"
     );
-    assert!(save_dir.is_dir(), "onay beklenmeden silindi");
+    assert!(
+        save_dir.is_dir(),
+        "it was deleted without waiting for confirmation"
+    );
 
     harness.get_by_label("Hayır").click();
     harness.run();
-    assert!(save_dir.is_dir(), "vazgeçilmesine rağmen silindi");
+    assert!(
+        save_dir.is_dir(),
+        "it was deleted although the user declined"
+    );
 }
 
-// ------------------------------------------------------------------------ dil
+// ------------------------------------------------------------------------ language
 
 #[test]
 fn the_interface_starts_in_the_configured_language() {

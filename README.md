@@ -13,7 +13,7 @@ makinede hiçbir çalışma zamanı gerektirmeyen tek bir çalıştırılabilir 
 - Onay isteyen silme
 - Yedek geçmişi ve geri yükleme
 - Çoklu save seçimi (Ctrl ile ekle, Shift ile aralık)
-- Otomatik yedekleme (zamanlayıcı ve eski yedekleri budama)
+- Otomatik yedekleme (zamanlayıcı ve eski otomatik yedekleri budama)
 - Zip'e dışa aktarma (masaüstüne)
 - Zip'ten içe aktarma, çakışma ve boyut denetimiyle
 - İlerleme göstergesi ve iptal
@@ -60,7 +60,7 @@ tar -xzf 7DaysToBackup-rust-linux.tar.gz
 
 ## Kaynaktan derleme
 
-Rust stable 1.97 veya üstü gerekir (`rust-toolchain.toml` sürümü sabitler).
+Rust stable 1.99 veya üstü gerekir (`rust-toolchain.toml` sürümü sabitler).
 
 ```bash
 git clone https://github.com/umityatarkalkmaz/7DaysToBackup-rust
@@ -117,13 +117,24 @@ Ayrıntılı günlük için `SEVENDAYS_DEBUG=1` ile çalıştırın.
   dönüştürülür. Yanlış yedeği seçmek veri kaybettirmez.
 - **Otomatik yedekleme araya girmez.** Elle başlattığınız bir işlem sürerken tur
   atlanır ve sonuç pencere açmadan durum satırına yazılır — oyun oynarken
-  önünüze pencere çıkmaz. Geçmiş, belirlediğiniz sayıya budanır.
+  önünüze pencere çıkmaz.
+- **Temizlik yalnızca otomatik yedekleri siler.** Otomatik yedeklerin klasör adı
+  `_auto` ile biter ve geçmişte "(otomatik)" diye görünür. Belirlediğiniz sayıyı
+  yalnızca onlar doldurur; elle aldığınız yedekler ve geri yüklemenin kenara
+  ayırdığı kopya siz silene kadar durur. Bu işaret gelmeden önce alınmış otomatik
+  yedekler elle alınanlardan ayırt edilemediği için onlar da silinmez;
+  istemediklerinizi geçmişten kendiniz silin.
 - **Seçim işlem sonrası korunur.** Yedekten sonra aynı save'i yeniden seçmeniz
   gerekmez; silinen bir save seçimden kendiliğinden düşer.
 - **Save listesi yalnızca dizinleri gösterir.** Map klasörüne düşmüş başıboş bir
   dosya save gibi görünmez.
-- **Hedefin dışına yazmaya çalışan zip reddedilir.** Yol içinde `..` taşıyan bir
-  arşiv sessizce kırpılıp içeri alınmaz; reddedilir ve nedeni söylenir.
+- **Hedefin dışına yazmaya çalışan zip reddedilir.** Yol içinde `..`, baştaki `/`
+  ya da sürücü harfi taşıyan bir arşiv sessizce kırpılıp içeri alınmaz; reddedilir
+  ve nedeni söylenir.
+- **İçe aktarma var olan bir save'e dokunmaz.** Aynı adlı save varsa işlem başlamaz;
+  iptal ya da hata hâlinde yalnızca o işlemin oluşturduğu dosyalar silinir.
+- **İşlem sürerken pencere kapatılırsa** uygulama işi iptal edip toparlamasını
+  bekler; geride yarım yedek kalmaz. Silme iptal edilemediği için bitmesi beklenir.
 - **Arşiv, bildirdiği boyuttan fazlasını açamaz.** Arşivin kendi beyan ettiği
   boyut yalan olabilir, o yüzden sınır gerçekten diske yazılan bayt üzerinden de
   uygulanır.
